@@ -180,7 +180,7 @@ class AffineTransformSparseInput {
         constexpr IndexType NumRegs =
     #if (defined(USE_VNNI) && defined(USE_AVX512)) || defined(USE_NEON_DOTPROD)
           3 * NumAccums;
-    #elif defined(USE_AVXVNNI)
+    #elif defined(USE_AVXVNNI) || defined(USE_AVX2)
           2 * NumAccums;
     #else
           NumAccums;
@@ -191,7 +191,7 @@ class AffineTransformSparseInput {
         UNROLLED_FOR (IndexType k = 0; k < NumAccums; ++k)
             acc[k] = biasvec[k];
 
-    #if defined(USE_AVXVNNI)
+    #if defined(USE_AVXVNNI) || defined(USE_AVX2)
         UNROLLED_FOR (IndexType k = NumAccums; k < NumRegs; ++k)
             acc[k] = vec_set_32(0);
     #elif defined(USE_NEON_DOTPROD)
@@ -269,7 +269,7 @@ class AffineTransformSparseInput {
             asm("" : "+r"(base_addr), "+r"(weights_base));  // opt barrier
         #endif
 
-        #if defined(USE_AVXVNNI)
+        #if defined(USE_AVXVNNI) || defined(USE_AVX2)
             while (bits)
             {
                 const isize   i0   = pop_lsb(bits);
@@ -363,7 +363,7 @@ class AffineTransformSparseInput {
         #endif
         }
 
-        #if defined(USE_AVXVNNI)
+        #if defined(USE_AVXVNNI) || defined(USE_AVX2)
         UNROLLED_FOR (IndexType l = 0; l < NumAccums; ++l)
             acc[l] = vec_add_32(acc[l], acc[l + NumAccums]);
         #elif defined(USE_NEON_DOTPROD)
