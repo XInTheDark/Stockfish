@@ -53,6 +53,7 @@ class MovePicker {
     MovePicker(const Position&, Move, int, const CapturePieceToHistory*);
     Move next_move();
     void skip_quiet_moves();
+    void set_secondary_move(Move m);
 
    private:
     template<typename Pred>
@@ -67,6 +68,7 @@ class MovePicker {
     const PieceToHistory**       continuationHistory;
     const SharedHistories*       sharedHistory;
     Move                         ttMove;
+    Move                         secondaryMove = Move::none();
     ExtMove *                    cur, *endCur, *endBadCaptures, *endBadMoves;
     Stages                       stage;
     Stages                       first_stage;
