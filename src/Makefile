@@ -975,6 +975,16 @@ endif
 ifeq ($(OS), Android)
 	CXXFLAGS += -fPIE
 	LDFLAGS += -fPIE -pie
+
+### 3.10.1 On x86-64 Linux, build a position-dependent executable. Debian, Ubuntu
+### and other distributions make GCC default to PIE, which turns every lookup in a
+### global table (attacks, Zobrist keys, NNUE LUTs) into a RIP-relative LEA plus an
+### indexed load. Non-PIE code addresses those tables directly.
+else ifeq ($(KERNEL):$(arch):$(filter $(comp),gcc clang),Linux:x86_64:$(comp))
+	ifneq ($(UNIVERSAL_SLICE),true)
+		CXXFLAGS += -fno-pie
+		LDFLAGS += -no-pie
+	endif
 endif
 
 ### 3.11 Inline settings
