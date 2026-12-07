@@ -140,7 +140,8 @@ MovePicker::MovePicker(const Position&              p,
                        const CapturePieceToHistory* cph,
                        const PieceToHistory**       ch,
                        const SharedHistories*       sh,
-                       int                          pl) :
+                       int                          pl,
+                       Move                         tm) :
     pos(p),
     mainHistory(mh),
     lowPlyHistory(lph),
@@ -148,6 +149,7 @@ MovePicker::MovePicker(const Position&              p,
     continuationHistory(ch),
     sharedHistory(sh),
     ttMove(ttm),
+    threatMove(tm),
     depth(d),
     ply(pl) {
 
@@ -258,6 +260,31 @@ ExtMove* MovePicker::generate_and_score() {
                 m.value = (*mainHist)[m.raw()] + (*ch0)[pc][to];
         }
     }
+
+    if constexpr (Type == CAPTURES || Type == QUIETS)
+    {
+        if (threatMove.is_ok())
+        {
+            const Square   tFrom  = threatMove.from_sq();
+            const Square   tTo    = threatMove.to_sq();
+            const Bitboard tBlock = Attacks::between_bb(tFrom, tTo);
+            for (ExtMove* p = cur; p < it; ++p)
+            {
+                if constexpr (Type == CAPTURES)
+                {
+                    if (p->from_sq() == tTo || p->to_sq() == tFrom || (tBlock & p->to_sq()))
+                        p->value += 8192;
+                }
+                else
+                {
+                    if (p->from_sq() == tTo)
+                        p->value += 14000;
+                    else if (tBlock & p->to_sq())
+                        p->value += 10000;
+                }
+            }
+        }
+    }
     return it;
 }
 
@@ -351,6 +378,10 @@ dispatch:
         assert(false);
         sf_unreachable();
     }
+}
+
+void MovePicker::set_threat_move(Move m) {
+    threatMove = m;
 }
 
 void MovePicker::skip_quiet_moves() {
