@@ -456,6 +456,10 @@ sf_always_inline Tile apply_feature_pair(Tile acc, const i8* data0, const i8* da
             acc[k]     = vec_sub_16(acc[k], lo);
             acc[k + 1] = vec_sub_16(acc[k + 1], hi);
         }
+        #if defined(__GNUC__) && !defined(__clang__) && defined(USE_AVX2) && !defined(USE_AVX512)
+        // Prevent GCC's scheduler from hoisting all tile loads and spilling YMM accumulators.
+        asm volatile("" : "+v"(acc[k]), "+v"(acc[k + 1]));
+        #endif
     }
     return acc;
 }
@@ -479,6 +483,9 @@ sf_always_inline Tile apply_feature_diff(Tile acc, const i8* add, const i8* sub)
         const vec_t us = vec_xor(vec_load(reinterpret_cast<const vec_t*>(sub) + k / 2), bias);
         acc[k]         = vec_add_16(acc[k], vec_maddubs_16(vec_unpacklo_8(ua, us), signs));
         acc[k + 1]     = vec_add_16(acc[k + 1], vec_maddubs_16(vec_unpackhi_8(ua, us), signs));
+        #if defined(__GNUC__) && !defined(__clang__) && defined(USE_AVX2) && !defined(USE_AVX512)
+        asm volatile("" : "+v"(acc[k]), "+v"(acc[k + 1]));
+        #endif
     }
     return acc;
 }
