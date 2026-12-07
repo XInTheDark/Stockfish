@@ -55,10 +55,8 @@ class MovePicker {
     void skip_quiet_moves();
 
    private:
-    template<typename Pred>
-    Move select(Pred);
     template<GenType T>
-    ExtMove* generate_and_score();
+    void generate_and_score();
 
     const Position&              pos;
     const ButterflyHistory*      mainHistory;
@@ -67,14 +65,21 @@ class MovePicker {
     const PieceToHistory**       continuationHistory;
     const SharedHistories*       sharedHistory;
     Move                         ttMove;
-    ExtMove *                    cur, *endCur, *endBadCaptures, *endBadMoves;
+    int                          count          = 0;
+    int                          paddedCount    = 0;
+    int                          remaining      = 0;
+    int                          badCapCount    = 0;
+    int                          badCapIdx      = 0;
+    int                          badQuietIdx    = 0;
     Stages                       stage;
     Stages                       first_stage;
     int                          threshold;
     Depth                        depth;
     int                          ply;
     bool                         skipQuiets = false;
-    ExtMove                      moves[MAX_MOVES];
+    alignas(64) i32              scores[MAX_MOVES];
+    Move                         moves[MAX_MOVES];
+    Move                         badCaptures[MAX_MOVES];
 };
 
 }  // namespace Stockfish

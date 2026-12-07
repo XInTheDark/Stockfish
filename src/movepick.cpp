@@ -20,10 +20,15 @@
 
 #include <cassert>
 #include <limits>
+#include <utility>
 
 #include "bitboard.h"
 #include "misc.h"
 #include "position.h"
+
+#if defined(USE_AVX512) || defined(USE_AVX2)
+    #include <immintrin.h>
+#endif
 
 namespace Stockfish {
 
@@ -33,7 +38,8 @@ enum Stages : i8 {
 
     GOOD_CAPTURE,
     GOOD_QUIET,
-    BAD_MOVES,
+    BAD_CAPTURES,
+    BAD_QUIETS,
 
     QSEARCH,
 
@@ -44,85 +50,157 @@ enum Stages : i8 {
 
 namespace {
 
-#ifdef USE_AVX512
-// Sorts up to 16 moves.
-struct MoveSorter {
-    static constexpr int MAX_ELEMENTS = 16;
+constexpr i32 SCORE_MIN = std::numeric_limits<i32>::min();
 
-    // Set the uninitialized move values to INT_MIN, so that they sort less than any other move
-    __m512i sortedValues = _mm512_set1_epi32(std::numeric_limits<int>::min());
-    __m512i sortedMoves  = _mm512_setzero_si512();
+#if defined(USE_AVX512)
+constexpr int SIMD_LANES = 16;
 
-    void insert(const ExtMove& m) {
-        const __m512i move  = _mm512_set1_epi32(m.raw());
-        const __m512i value = _mm512_set1_epi32(m.value);
-
-        assert(m.value > std::numeric_limits<int>::min());
-        const u16 below = _mm512_cmplt_epi32_mask(sortedValues, value);
-
-        // min picks the new score at the insertion point and the previous lane's score after it.
-        const __m512i predecessors = _mm512_alignr_epi32(sortedValues, value, 15);
-        sortedValues = _mm512_mask_min_epi32(sortedValues, below, value, predecessors);
-        sortedMoves  = _mm512_mask_expand_epi32(move, _kadd_mask16(below, -1), sortedMoves);
-    }
-
-    void write_sorted(ExtMove* moves, isize count) const {
-        static_assert(sizeof(ExtMove) == 8);
-        assert(count <= MAX_ELEMENTS);
-
-        // Because values and moves are stored separately, we need to reassemble the ExtMoves
-        auto write = [&](int offset, const __m512i indices) {
-            const isize storeCount = count - offset;
-
-            if (storeCount > 0)
-            {
-                const __m512i extMoves =
-                  _mm512_permutex2var_epi32(sortedMoves, indices, sortedValues);
-                _mm512_mask_storeu_epi64(moves + offset, (1 << storeCount) - 1, extMoves);
-            }
-        };
-
-        write(0, _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23));
-        write(8, _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31));
-    }
-};
-#endif
-
-
-// Sort moves in descending order up to and including a given limit.
-// The order of moves smaller than the limit is left unspecified.
-void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
-
-    if (end - begin <= 1)
-        return;
-
-    ExtMove *sortedEnd = begin, *p = begin;
-
-#ifdef USE_AVX512
-    MoveSorter sorter;
-    for (; p < end; ++p)
-        if (p->value >= limit)
-        {
-            if (sortedEnd - begin >= MoveSorter::MAX_ELEMENTS)  // sorter full
-                break;
-
-            sorter.insert(*p);
-            *p = *sortedEnd++;
-        }
-    sorter.write_sorted(begin, sortedEnd - begin);
-    // Use scalar implementation for any remaining elements
-#endif
-
-    for (; p < end; ++p)
-        if (p->value >= limit)
-        {
-            ExtMove tmp = *p, *q;
-            *p          = *sortedEnd;
-            for (q = sortedEnd++; q != begin && *(q - 1) < tmp; --q)
-                *q = *(q - 1);
-            *q = tmp;
-        }
+sf_always_inline i32 hmax_epi32(__m512i v) {
+    __m256i m256 = _mm256_max_epi32(_mm512_castsi512_si256(v), _mm512_extracti32x8_epi32(v, 1));
+    __m128i m128 = _mm_max_epi32(_mm256_castsi256_si128(m256), _mm256_extracti128_si256(m256, 1));
+    m128         = _mm_max_epi32(m128, _mm_shuffle_epi32(m128, 0x4E));
+    m128         = _mm_max_epi32(m128, _mm_shuffle_epi32(m128, 0xB1));
+    return _mm_cvtsi128_si32(m128);
 }
+
+sf_always_inline std::pair<int, i32> pick_best_index(const i32* scores, int paddedCount) {
+    if (paddedCount == 16)
+    {
+        const __m512i   v      = _mm512_load_si512(scores);
+        const i32       maxVal = hmax_epi32(v);
+        const __mmask16 eq     = _mm512_cmpeq_epi32_mask(v, _mm512_set1_epi32(maxVal));
+        return {int(lsb(u64(eq))), maxVal};
+    }
+    if (paddedCount == 32)
+    {
+        const __m512i v0     = _mm512_load_si512(scores);
+        const __m512i v1     = _mm512_load_si512(scores + 16);
+        const i32     maxVal = hmax_epi32(_mm512_max_epi32(v0, v1));
+        const __m512i mv     = _mm512_set1_epi32(maxVal);
+        const u32     eq0    = _mm512_cmpeq_epi32_mask(v0, mv);
+        if (eq0)
+            return {int(lsb(u64(eq0))), maxVal};
+        const u32 eq1 = _mm512_cmpeq_epi32_mask(v1, mv);
+        return {16 + int(lsb(u64(eq1))), maxVal};
+    }
+
+    __m512i vmax = _mm512_load_si512(scores);
+    for (int i = 16; i < paddedCount; i += 16)
+        vmax = _mm512_max_epi32(vmax, _mm512_load_si512(scores + i));
+
+    const i32     maxVal = hmax_epi32(vmax);
+    const __m512i mv     = _mm512_set1_epi32(maxVal);
+    for (int i = 0; i < paddedCount; i += 16)
+    {
+        const u32 eq = _mm512_cmpeq_epi32_mask(_mm512_load_si512(scores + i), mv);
+        if (eq)
+            return {i + int(lsb(u64(eq))), maxVal};
+    }
+    assert(false);
+    sf_unreachable();
+}
+
+#elif defined(USE_AVX2)
+constexpr int SIMD_LANES = 8;
+
+sf_always_inline i32 hmax_epi32(__m256i v) {
+    __m128i m128 = _mm_max_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    m128         = _mm_max_epi32(m128, _mm_shuffle_epi32(m128, 0x4E));
+    m128         = _mm_max_epi32(m128, _mm_shuffle_epi32(m128, 0xB1));
+    return _mm_cvtsi128_si32(m128);
+}
+
+sf_always_inline std::pair<int, i32> pick_best_index(const i32* scores, int paddedCount) {
+    if (paddedCount == 8)
+    {
+        const __m256i v      = _mm256_load_si256(reinterpret_cast<const __m256i*>(scores));
+        const i32     maxVal = hmax_epi32(v);
+        const u32     eq =
+          _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, _mm256_set1_epi32(maxVal))));
+        return {int(lsb(u64(eq))), maxVal};
+    }
+    if (paddedCount == 16)
+    {
+        const __m256i v0     = _mm256_load_si256(reinterpret_cast<const __m256i*>(scores));
+        const __m256i v1     = _mm256_load_si256(reinterpret_cast<const __m256i*>(scores + 8));
+        const i32     maxVal = hmax_epi32(_mm256_max_epi32(v0, v1));
+        const __m256i mv     = _mm256_set1_epi32(maxVal);
+        const u32     eq0    = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v0, mv)));
+        if (eq0)
+            return {int(lsb(u64(eq0))), maxVal};
+        const u32 eq1 = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v1, mv)));
+        return {8 + int(lsb(u64(eq1))), maxVal};
+    }
+    if (paddedCount == 24)
+    {
+        const __m256i v0     = _mm256_load_si256(reinterpret_cast<const __m256i*>(scores));
+        const __m256i v1     = _mm256_load_si256(reinterpret_cast<const __m256i*>(scores + 8));
+        const __m256i v2     = _mm256_load_si256(reinterpret_cast<const __m256i*>(scores + 16));
+        const i32     maxVal = hmax_epi32(_mm256_max_epi32(_mm256_max_epi32(v0, v1), v2));
+        const __m256i mv     = _mm256_set1_epi32(maxVal);
+        const u32     eq0    = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v0, mv)));
+        if (eq0)
+            return {int(lsb(u64(eq0))), maxVal};
+        const u32 eq1 = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v1, mv)));
+        if (eq1)
+            return {8 + int(lsb(u64(eq1))), maxVal};
+        const u32 eq2 = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v2, mv)));
+        return {16 + int(lsb(u64(eq2))), maxVal};
+    }
+    if (paddedCount == 32)
+    {
+        const __m256i v0     = _mm256_load_si256(reinterpret_cast<const __m256i*>(scores));
+        const __m256i v1     = _mm256_load_si256(reinterpret_cast<const __m256i*>(scores + 8));
+        const __m256i v2     = _mm256_load_si256(reinterpret_cast<const __m256i*>(scores + 16));
+        const __m256i v3     = _mm256_load_si256(reinterpret_cast<const __m256i*>(scores + 24));
+        const i32     maxVal =
+          hmax_epi32(_mm256_max_epi32(_mm256_max_epi32(v0, v1), _mm256_max_epi32(v2, v3)));
+        const __m256i mv  = _mm256_set1_epi32(maxVal);
+        const u32     eq0 = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v0, mv)));
+        if (eq0)
+            return {int(lsb(u64(eq0))), maxVal};
+        const u32 eq1 = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v1, mv)));
+        if (eq1)
+            return {8 + int(lsb(u64(eq1))), maxVal};
+        const u32 eq2 = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v2, mv)));
+        if (eq2)
+            return {16 + int(lsb(u64(eq2))), maxVal};
+        const u32 eq3 = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v3, mv)));
+        return {24 + int(lsb(u64(eq3))), maxVal};
+    }
+
+    __m256i vmax = _mm256_load_si256(reinterpret_cast<const __m256i*>(scores));
+    for (int i = 8; i < paddedCount; i += 8)
+        vmax = _mm256_max_epi32(vmax, _mm256_load_si256(reinterpret_cast<const __m256i*>(scores + i)));
+
+    const i32     maxVal = hmax_epi32(vmax);
+    const __m256i mv     = _mm256_set1_epi32(maxVal);
+    for (int i = 0; i < paddedCount; i += 8)
+    {
+        const __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(scores + i));
+        const u32     eq = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, mv)));
+        if (eq)
+            return {i + int(lsb(u64(eq))), maxVal};
+    }
+    assert(false);
+    sf_unreachable();
+}
+
+#else
+constexpr int SIMD_LANES = 1;
+
+sf_always_inline std::pair<int, i32> pick_best_index(const i32* scores, int paddedCount) {
+    int bestIdx = 0;
+    i32 bestVal = scores[0];
+    for (int i = 1; i < paddedCount; ++i)
+        if (scores[i] > bestVal)
+        {
+            bestVal = scores[i];
+            bestIdx = i;
+        }
+    return {bestIdx, bestVal};
+}
+#endif
 
 }  // namespace
 
@@ -170,11 +248,9 @@ MovePicker::MovePicker(const Position& p, Move ttm, int th, const CapturePieceTo
     stage       = ttm && pos.capture_stage(ttm) && pos.legal(ttm) ? TT : INIT_FIRST_STAGE;
 }
 
-// Assigns a numerical value to each move in a list, used for sorting.
-// Captures are ordered by Most Valuable Victim (MVV), preferring captures
-// with a good history. Quiet moves are ordered using the history tables.
+// Assigns a numerical value to each move in a list, used for lazy best-move selection.
 template<GenType Type>
-ExtMove* MovePicker::generate_and_score() {
+void MovePicker::generate_and_score() {
 
     static_assert(Type == CAPTURES || Type == QUIETS || Type == EVASIONS, "Wrong type");
 
@@ -191,10 +267,12 @@ ExtMove* MovePicker::generate_and_score() {
         threatByLesser[KING]  = 0;
     }
 
-    const MoveList<Type> ml(pos);  // move generation
+    // Generate directly into moves[], avoiding a temporary MoveList copy.
+    Move* const end = generate<Type>(pos, moves);
+    count           = int(end - moves);
 
     [[maybe_unused]] const Bitboard threats =
-      Type == CAPTURES && ml.size() ? pos.threats_by(ALL_PIECES) : 0;
+      Type == CAPTURES && count ? pos.threats_by(ALL_PIECES) : 0;
 
     const auto* mainHist = Type != CAPTURES ? &(*mainHistory)[us] : nullptr;
     const auto* pawnHist = Type == QUIETS ? &sharedHistory->pawn_entry(pos) : nullptr;
@@ -203,14 +281,18 @@ ExtMove* MovePicker::generate_and_score() {
     const auto* ch2      = Type == QUIETS ? continuationHistory[2] : nullptr;
     const auto* ch3      = Type == QUIETS ? continuationHistory[3] : nullptr;
     const auto* ch5      = Type == QUIETS ? continuationHistory[5] : nullptr;
-    const auto* lph =
-      Type == QUIETS && ply < LOW_PLY_HISTORY_SIZE ? &(*lowPlyHistory)[ply] : nullptr;
 
-    ExtMove* it = cur;
-    for (const Move move : ml)
+
+    int rem = 0;
+    for (int i = 0; i < count; ++i)
     {
-        ExtMove& m = *it++;
-        m          = move;
+        const Move m = moves[i];
+        if (m == ttMove)
+        {
+            scores[i] = SCORE_MIN;
+            continue;
+        }
+        ++rem;
 
         const Square    from          = m.from_sq();
         const Square    to            = m.to_sq();
@@ -219,14 +301,11 @@ ExtMove* MovePicker::generate_and_score() {
         const Piece     capturedPiece = pos.piece_on(to);
 
         if constexpr (Type == CAPTURES)
-            m.value = (*captureHistory)[pc][to][bool(threats & to)][type_of(capturedPiece)]
-                    + 7 * PieceValue[capturedPiece];
+            scores[i] = (*captureHistory)[pc][to][bool(threats & to)][type_of(capturedPiece)]
+                      + 7 * PieceValue[capturedPiece];
 
         else if constexpr (Type == QUIETS)
         {
-            // Use a local accumulator to eliminate redundant stores to m.value
-
-            // histories
             int value = 2 * (*mainHist)[m.raw()];
             value += 2 * (*pawnHist)[pc][to];
             value += (*ch0)[pc][to];
@@ -235,42 +314,37 @@ ExtMove* MovePicker::generate_and_score() {
             value += (*ch3)[pc][to];
             value += (*ch5)[pc][to];
 
-            // penalty for moving to a square threatened by a lesser piece
-            // or bonus for escaping an attack by a lesser piece.
             int v = 20 * (bool(threatByLesser[pt] & from) - bool(threatByLesser[pt] & to));
             value += PieceValue[pt] * v;
 
-            if (lph)
-                value += 8 * (*lph)[m.raw()] / (1 + ply);
-
-            // bonus for checks
             if ((pos.check_squares(pt) & to) && pos.see_ge(m, -75))
                 value += 16384;
 
-            m.value = value;
+            scores[i] = value;
         }
 
         else  // Type == EVASIONS
         {
             if (pos.capture_stage(m))
-                m.value = PieceValue[capturedPiece] + (1 << 28);
+                scores[i] = PieceValue[capturedPiece] + (1 << 28);
             else
-                m.value = (*mainHist)[m.raw()] + (*ch0)[pc][to];
+                scores[i] = (*mainHist)[m.raw()] + (*ch0)[pc][to];
         }
     }
-    return it;
-}
 
-// Returns the next move satisfying a predicate function.
-// This never returns the TT move, as it was emitted before.
-template<typename Pred>
-Move MovePicker::select(Pred filter) {
+    if constexpr (Type == QUIETS)
+        if (ply < LOW_PLY_HISTORY_SIZE)
+        {
+            const auto& lph = (*lowPlyHistory)[ply];
+            for (int i = 0; i < count; ++i)
+                if (scores[i] != SCORE_MIN)
+                    scores[i] += 8 * lph[moves[i].raw()] / (1 + ply);
+        }
 
-    for (; cur < endCur; ++cur)
-        if (*cur != ttMove && filter())
-            return *cur++;
-
-    return Move::none();
+    remaining   = rem;
+    paddedCount = (count + SIMD_LANES - 1) & ~(SIMD_LANES - 1);
+    for (int i = count; i < paddedCount; ++i)
+        scores[i] = SCORE_MIN;
 }
 
 // This is the most important method of the MovePicker class. We emit one
@@ -288,64 +362,107 @@ dispatch:
         return ttMove;
 
     case INIT_FIRST_STAGE :
-        cur = endBadMoves = moves;
+        badCapCount = badCapIdx = 0;
 
         if (first_stage == EVASION)
-            endCur = generate_and_score<EVASIONS>();
+            generate_and_score<EVASIONS>();
         else
-            endCur = generate_and_score<CAPTURES>();
-
-        partial_insertion_sort(cur, endCur, std::numeric_limits<int>::min());
+            generate_and_score<CAPTURES>();
 
         stage = first_stage;
         goto dispatch;
 
     case GOOD_CAPTURE :
-        if (Move move = select([&]() {
-                if (pos.see_ge(*cur, -cur->value / 18))
-                    return true;
-                *endBadMoves++ = *cur;
-                return false;
-            }))
-            return move;
-
-        endBadCaptures = endBadMoves;
+        while (remaining > 0)
+        {
+            const auto [idx, val] = pick_best_index(scores, paddedCount);
+            scores[idx]           = SCORE_MIN;
+            --remaining;
+            const Move move = moves[idx];
+            if (pos.see_ge(move, -val / 18))
+                return move;
+            badCaptures[badCapCount++] = move;
+        }
 
         if (!skipQuiets)
         {
-            // initialize quiet moves
-            cur    = endBadMoves;
-            endCur = generate_and_score<QUIETS>();
-
-            partial_insertion_sort(cur, endCur, -3560 * depth);
-
+            generate_and_score<QUIETS>();
             stage = GOOD_QUIET;
             [[fallthrough]];
 
         case GOOD_QUIET :
-            if (Move move = select([&]() {
-                    if (cur->value > goodQuietThreshold)
-                        return true;
-                    *endBadMoves++ = *cur;
-                    return false;
-                }))
-                return move;
+            if (remaining > 0)
+            {
+                const auto [idx, val] = pick_best_index(scores, paddedCount);
+                if (val > goodQuietThreshold)
+                {
+                    scores[idx] = SCORE_MIN;
+                    --remaining;
+                    return moves[idx];
+                }
+                if (val < -3560 * depth)
+                    remaining = 0;
+            }
         }
+        else
+            count = 0;
 
-        // Prepare the pointers to loop over the bad captures
-        cur    = moves;
-        endCur = endBadMoves;
-
-        stage = BAD_MOVES;
+        badCapIdx   = 0;
+        badQuietIdx = 0;
+        stage       = BAD_CAPTURES;
         [[fallthrough]];
 
-    case BAD_MOVES :
+    case BAD_CAPTURES :
+        if (badCapIdx < badCapCount)
+            return badCaptures[badCapIdx++];
+
+        if (skipQuiets)
+            return Move::none();
+
+        stage = BAD_QUIETS;
+        [[fallthrough]];
+
+    case BAD_QUIETS :
+        if (remaining > 0)
+        {
+            const auto [idx, val] = pick_best_index(scores, paddedCount);
+            if (val >= -3560 * depth)
+            {
+                scores[idx] = SCORE_MIN;
+                --remaining;
+                return moves[idx];
+            }
+            remaining = 0;
+        }
+        while (badQuietIdx < count)
+        {
+            const int i = badQuietIdx++;
+            if (scores[i] != SCORE_MIN)
+                return moves[i];
+        }
+        return Move::none();
+
     case QSEARCH :
     case EVASION :
-        return select([]() { return true; });
+        if (remaining > 0)
+        {
+            const auto [idx, val] = pick_best_index(scores, paddedCount);
+            scores[idx]           = SCORE_MIN;
+            --remaining;
+            return moves[idx];
+        }
+        return Move::none();
 
     case PROBCUT :
-        return select([&]() { return pos.see_ge(*cur, threshold); });
+        while (remaining > 0)
+        {
+            const auto [idx, val] = pick_best_index(scores, paddedCount);
+            scores[idx]           = SCORE_MIN;
+            --remaining;
+            if (pos.see_ge(moves[idx], threshold))
+                return moves[idx];
+        }
+        return Move::none();
 
     default :
         assert(false);
@@ -355,8 +472,19 @@ dispatch:
 
 void MovePicker::skip_quiet_moves() {
     skipQuiets = true;
-    if (stage == BAD_MOVES || stage == GOOD_QUIET)
-        endCur = endBadMoves = endBadCaptures;  // discards current-stage and bad quiet moves
+    if (stage == GOOD_QUIET)
+    {
+        count       = 0;
+        remaining   = 0;
+        badCapIdx   = 0;
+        badQuietIdx = 0;
+        stage       = BAD_CAPTURES;
+    }
+    else if (stage == BAD_QUIETS)
+    {
+        remaining   = 0;
+        badQuietIdx = count;
+    }
 }
 
 }  // namespace Stockfish
