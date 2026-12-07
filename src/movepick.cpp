@@ -25,6 +25,10 @@
 #include "misc.h"
 #include "position.h"
 
+#if defined(USE_AVX2)
+    #include <immintrin.h>
+#endif
+
 namespace Stockfish {
 
 enum Stages : i8 {
@@ -86,6 +90,81 @@ struct MoveSorter {
         write(8, _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31));
     }
 };
+#elif defined(USE_AVX2)
+// Sorts up to 16 moves, kept in two halves of 8 lanes each (lanes 0-7 in lo, 8-15 in hi).
+struct MoveSorter {
+    static constexpr int MAX_ELEMENTS = 16;
+
+    // Set the uninitialized move values to INT_MIN, so that they sort less than any other move
+    __m256i valuesLo = _mm256_set1_epi32(std::numeric_limits<int>::min());
+    __m256i valuesHi = _mm256_set1_epi32(std::numeric_limits<int>::min());
+    __m256i movesLo  = _mm256_setzero_si256();
+    __m256i movesHi  = _mm256_setzero_si256();
+
+    void insert(const ExtMove& m) {
+        const __m256i move  = _mm256_set1_epi32(m.raw());
+        const __m256i value = _mm256_set1_epi32(m.value);
+
+        assert(m.value > std::numeric_limits<int>::min());
+
+        // Lane i takes lane i - 1. Lane 0 of the low half takes the new element,
+        // lane 0 of the high half takes lane 7 of the low half.
+        const __m256i up   = _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6);
+        const __m256i last = _mm256_set1_epi32(7);
+
+        const __m256i belowLo = _mm256_cmpgt_epi32(value, valuesLo);
+        const __m256i belowHi = _mm256_cmpgt_epi32(value, valuesHi);
+
+        const __m256i predValLo =
+          _mm256_blend_epi32(_mm256_permutevar8x32_epi32(valuesLo, up), value, 1);
+        const __m256i predValHi = _mm256_blend_epi32(
+          _mm256_permutevar8x32_epi32(valuesHi, up), _mm256_permutevar8x32_epi32(valuesLo, last), 1);
+        const __m256i predMoveLo =
+          _mm256_blend_epi32(_mm256_permutevar8x32_epi32(movesLo, up), move, 1);
+        const __m256i predMoveHi = _mm256_blend_epi32(
+          _mm256_permutevar8x32_epi32(movesHi, up), _mm256_permutevar8x32_epi32(movesLo, last), 1);
+
+        // min picks the new score at the insertion point and the previous lane's score after it.
+        valuesLo = _mm256_blendv_epi8(valuesLo, _mm256_min_epi32(value, predValLo), belowLo);
+        valuesHi = _mm256_blendv_epi8(valuesHi, _mm256_min_epi32(value, predValHi), belowHi);
+
+        // Among shifted lanes, only the insertion point now holds the new score,
+        // since every lane after it holds a strictly smaller one.
+        const __m256i insLo = _mm256_and_si256(belowLo, _mm256_cmpeq_epi32(valuesLo, value));
+        const __m256i insHi = _mm256_and_si256(belowHi, _mm256_cmpeq_epi32(valuesHi, value));
+
+        movesLo = _mm256_blendv_epi8(_mm256_blendv_epi8(movesLo, predMoveLo, belowLo), move, insLo);
+        movesHi = _mm256_blendv_epi8(_mm256_blendv_epi8(movesHi, predMoveHi, belowHi), move, insHi);
+    }
+
+    void write_sorted(ExtMove* moves, isize count) const {
+        static_assert(sizeof(ExtMove) == 8);
+        assert(count <= MAX_ELEMENTS);
+
+        // Because values and moves are stored separately, we need to reassemble the ExtMoves
+        auto write = [&](int offset, const __m256i extMoves) {
+            const isize storeCount = count - offset;
+
+            if (storeCount > 0)
+            {
+                const __m256i mask =
+                  _mm256_cmpgt_epi64(_mm256_set1_epi64x(storeCount), _mm256_setr_epi64x(0, 1, 2, 3));
+                _mm256_maskstore_epi64(reinterpret_cast<long long*>(moves + offset), mask, extMoves);
+            }
+        };
+
+        // unpacklo/hi give [0, 1, 4, 5] and [2, 3, 6, 7] in ExtMove order
+        const __m256i lo01 = _mm256_unpacklo_epi32(movesLo, valuesLo);
+        const __m256i lo23 = _mm256_unpackhi_epi32(movesLo, valuesLo);
+        const __m256i hi01 = _mm256_unpacklo_epi32(movesHi, valuesHi);
+        const __m256i hi23 = _mm256_unpackhi_epi32(movesHi, valuesHi);
+
+        write(0, _mm256_permute2x128_si256(lo01, lo23, 0x20));
+        write(4, _mm256_permute2x128_si256(lo01, lo23, 0x31));
+        write(8, _mm256_permute2x128_si256(hi01, hi23, 0x20));
+        write(12, _mm256_permute2x128_si256(hi01, hi23, 0x31));
+    }
+};
 #endif
 
 
@@ -98,7 +177,7 @@ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
 
     ExtMove *sortedEnd = begin, *p = begin;
 
-#ifdef USE_AVX512
+#if defined(USE_AVX512) || defined(USE_AVX2)
     MoveSorter sorter;
     for (; p < end; ++p)
         if (p->value >= limit)
