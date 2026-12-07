@@ -827,6 +827,12 @@ Value Search::Worker::search(
     ss->statScore              = 0;
     (ss + 2)->cutoffCnt        = 0;
     (ss + 1)->priorNMPFailHigh = 0;
+    ss->failHighMove           = Move::none();
+    Move singAltMove           = Move::none();
+    Move     liveThreat        = Move::none();
+    Square   liveThreatFrom    = SQ_NONE;
+    Square   liveThreatTo      = SQ_NONE;
+    Bitboard liveThreatBlock   = 0;
 
     const auto correctionValue = correction_value(*this, pos, ss);
 
@@ -923,13 +929,25 @@ Value Search::Worker::search(
 
                     // Check that the ttValue after the tt move would also trigger a cutoff
                     if (!is_valid(ttDataNext.value))
+                    {
+                        if (ttData.value >= beta)
+                            ss->failHighMove = ttData.move;
                         return ttData.value;
+                    }
 
                     if ((ttData.value >= beta) == (-ttDataNext.value >= beta))
+                    {
+                        if (ttData.value >= beta)
+                            ss->failHighMove = ttData.move;
                         return ttData.value;
+                    }
                 }
                 else
+                {
+                    if (ttData.value >= beta)
+                        ss->failHighMove = ttData.move;
                     return ttData.value;
+                }
             }
         }
         // Case B: No cutoff, but depth was sufficient, so the bound points the wrong way.
@@ -1080,6 +1098,14 @@ Value Search::Worker::search(
         // to hold beta, so search the rest of the node one ply shallower.
         else if (nullValue >= beta - 57 && depth >= 2)
             depth--;
+
+        if (nullValue < beta && (ss + 1)->failHighMove.is_ok())
+        {
+            liveThreat      = (ss + 1)->failHighMove;
+            liveThreatFrom  = liveThreat.from_sq();
+            liveThreatTo    = liveThreat.to_sq();
+            liveThreatBlock = Attacks::between_bb(liveThreatFrom, liveThreatTo);
+        }
     }
 
     improving |= ss->staticEval >= beta;
@@ -1129,7 +1155,10 @@ Value Search::Worker::search(
                                probCutDepth + 1, move, unadjustedStaticEval, tt.generation());
 
                 if (!is_decisive(value))
+                {
+                    ss->failHighMove = move;
                     return value - (probCutBeta - beta);
+                }
             }
         }
     }
@@ -1148,7 +1177,7 @@ moves_loop:  // When in check, search starts here
 
 
     MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory, contHist,
-                  &sharedHistory, ss->ply);
+                  &sharedHistory, ss->ply, liveThreat);
 
     value = bestValue;
 
@@ -1198,7 +1227,7 @@ moves_loop:  // When in check, search starts here
 
         // Step 15. Pruning at shallow depths.
         // Depth conditions are important for mate finding.
-        if (!rootNode && pos.non_pawn_material(us) && !is_loss(bestValue))
+        if (!rootNode && pos.non_pawn_material(us) && !is_loss(bestValue) && move != singAltMove)
         {
             // Skip quiet moves if movecount exceeds our threshold
             if (moveCount >= (3 + depth * depth) / (2 - improving))
@@ -1333,10 +1362,20 @@ moves_loop:  // When in check, search starts here
             // if the ttMove is singular or can do a multi-cut, so we reduce the
             // ttMove in favor of other moves based on some conditions:
 
-            // If the ttMove is assumed to fail high over current beta or
-            // if we are on a cutNode
-            else if (ttData.value >= beta || cutNode)
-                extension = -3;
+            else
+            {
+                if (ss->failHighMove.is_ok() && ss->failHighMove != move)
+                {
+                    singAltMove = ss->failHighMove;
+                    mp.set_secondary_move(singAltMove);
+                }
+                ss->failHighMove = Move::none();
+
+                // If the ttMove is assumed to fail high over current beta or
+                // if we are on a cutNode
+                if (ttData.value >= beta || cutNode)
+                    extension = -3;
+            }
         }
 
         u64 nodeCount = rootNode ? u64(nodes) : 0;
@@ -1378,6 +1417,9 @@ moves_loop:  // When in check, search starts here
             else if (move == ttData.move)
                 r -= 1909;
 
+            if (move == singAltMove)
+                r -= 1600;
+
             if (capture)
                 ss->statScore =
                   (973 * int(PieceValue[pos.captured_piece()])
@@ -1396,6 +1438,14 @@ moves_loop:  // When in check, search starts here
 
             if (!capture && !is_decisive(alpha))
                 r += 3 * std::clamp(alpha - eval, -64, 96);
+
+            if (liveThreat.is_ok())
+            {
+                if (move.from_sq() == liveThreatTo)
+                    r -= 1024;
+                else if (move.to_sq() == liveThreatFrom || (liveThreatBlock & move.to_sq()))
+                    r -= 640;
+            }
 
             // Scale up reductions for expected ALL nodes
             if (allNode)
@@ -1473,6 +1523,22 @@ moves_loop:  // When in check, search starts here
 
         // Step 21. Undo move
         undo_move(pos, move);
+        if (moveCount == 1 && move == ttData.move && !liveThreat.is_ok() && value <= alpha)
+        {
+            const Move ref = (ss + 1)->failHighMove;
+            if (ref.is_ok() && ref.to_sq() != move.to_sq())
+            {
+                const Piece target = pos.piece_on(ref.to_sq());
+                if (target != NO_PIECE && color_of(target) == us)
+                {
+                    liveThreat      = ref;
+                    liveThreatFrom  = ref.from_sq();
+                    liveThreatTo    = ref.to_sq();
+                    liveThreatBlock = Attacks::between_bb(liveThreatFrom, liveThreatTo);
+                    mp.set_threat_move(liveThreat);
+                }
+            }
+        }
 
         assert(value > -VALUE_INFINITE && value < VALUE_INFINITE);
 
@@ -1575,6 +1641,7 @@ moves_loop:  // When in check, search starts here
                 if (value >= beta)
                 {
                     // (*Scaler) Infrequent and small updates scale well
+                    ss->failHighMove = move;
                     ss->cutoffCnt += (extension < 2) || PvNode;
                     assert(value >= beta);  // Fail high
                     break;
@@ -1729,8 +1796,9 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         ss->pv->clear();
     }
 
-    bestMove    = Move::none();
-    ss->inCheck = pos.checkers();
+    bestMove         = Move::none();
+    ss->failHighMove = Move::none();
+    ss->inCheck      = pos.checkers();
     moveCount   = 0;
 
     // Used to send selDepth info to GUI (selDepth counts from 1, ply from 0)
@@ -1755,7 +1823,11 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     // At non-PV nodes we check for an early TT cutoff
     if (!PvNode && ttData.depth >= DEPTH_QS && is_valid(ttData.value)
         && (ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER)))
+    {
+        if (ttData.value >= beta)
+            ss->failHighMove = ttData.move;
         return ttData.value;
+    }
 
     // Step 4. Static evaluation of the position
     Value unadjustedStaticEval = VALUE_NONE;
@@ -1887,7 +1959,10 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
                 if (value < beta)  // Update alpha here!
                     alpha = value;
                 else
+                {
+                    ss->failHighMove = move;
                     break;  // Fail high
+                }
             }
         }
     }

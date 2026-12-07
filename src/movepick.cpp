@@ -29,6 +29,7 @@ namespace Stockfish {
 
 enum Stages : i8 {
     TT,
+    SECONDARY,
     INIT_FIRST_STAGE,
 
     GOOD_CAPTURE,
@@ -140,7 +141,8 @@ MovePicker::MovePicker(const Position&              p,
                        const CapturePieceToHistory* cph,
                        const PieceToHistory**       ch,
                        const SharedHistories*       sh,
-                       int                          pl) :
+                       int                          pl,
+                       Move                         tm) :
     pos(p),
     mainHistory(mh),
     lowPlyHistory(lph),
@@ -148,6 +150,7 @@ MovePicker::MovePicker(const Position&              p,
     continuationHistory(ch),
     sharedHistory(sh),
     ttMove(ttm),
+    threatMove(tm),
     depth(d),
     ply(pl) {
 
@@ -258,6 +261,31 @@ ExtMove* MovePicker::generate_and_score() {
                 m.value = (*mainHist)[m.raw()] + (*ch0)[pc][to];
         }
     }
+
+    if constexpr (Type == CAPTURES || Type == QUIETS)
+    {
+        if (threatMove.is_ok())
+        {
+            const Square   tFrom  = threatMove.from_sq();
+            const Square   tTo    = threatMove.to_sq();
+            const Bitboard tBlock = Attacks::between_bb(tFrom, tTo);
+            for (ExtMove* p = cur; p < it; ++p)
+            {
+                if constexpr (Type == CAPTURES)
+                {
+                    if (p->from_sq() == tTo || p->to_sq() == tFrom || (tBlock & p->to_sq()))
+                        p->value += 8192;
+                }
+                else
+                {
+                    if (p->from_sq() == tTo)
+                        p->value += 14000;
+                    else if (tBlock & p->to_sq())
+                        p->value += 10000;
+                }
+            }
+        }
+    }
     return it;
 }
 
@@ -267,7 +295,7 @@ template<typename Pred>
 Move MovePicker::select(Pred filter) {
 
     for (; cur < endCur; ++cur)
-        if (*cur != ttMove && filter())
+        if (*cur != ttMove && *cur != secondaryMove && filter())
             return *cur++;
 
     return Move::none();
@@ -286,6 +314,10 @@ dispatch:
     case TT :
         stage = INIT_FIRST_STAGE;
         return ttMove;
+
+    case SECONDARY :
+        stage = INIT_FIRST_STAGE;
+        return secondaryMove;
 
     case INIT_FIRST_STAGE :
         cur = endBadMoves = moves;
@@ -351,6 +383,18 @@ dispatch:
         assert(false);
         sf_unreachable();
     }
+}
+
+void MovePicker::set_secondary_move(Move m) {
+    if (stage == INIT_FIRST_STAGE && m && m != ttMove && pos.legal(m))
+    {
+        secondaryMove = m;
+        stage         = SECONDARY;
+    }
+}
+
+void MovePicker::set_threat_move(Move m) {
+    threatMove = m;
 }
 
 void MovePicker::skip_quiet_moves() {
