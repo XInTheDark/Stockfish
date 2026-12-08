@@ -29,6 +29,7 @@ namespace Stockfish {
 
 enum Stages : i8 {
     TT,
+    SECONDARY,
     INIT_FIRST_STAGE,
 
     GOOD_CAPTURE,
@@ -267,7 +268,7 @@ template<typename Pred>
 Move MovePicker::select(Pred filter) {
 
     for (; cur < endCur; ++cur)
-        if (*cur != ttMove && filter())
+        if (*cur != ttMove && *cur != secondaryMove && filter())
             return *cur++;
 
     return Move::none();
@@ -286,6 +287,10 @@ dispatch:
     case TT :
         stage = INIT_FIRST_STAGE;
         return ttMove;
+
+    case SECONDARY :
+        stage = INIT_FIRST_STAGE;
+        return secondaryMove;
 
     case INIT_FIRST_STAGE :
         cur = endBadMoves = moves;
@@ -350,6 +355,14 @@ dispatch:
     default :
         assert(false);
         sf_unreachable();
+    }
+}
+
+void MovePicker::set_secondary_move(Move m) {
+    if (stage == INIT_FIRST_STAGE && m && m != ttMove && pos.legal(m))
+    {
+        secondaryMove = m;
+        stage         = SECONDARY;
     }
 }
 

@@ -827,6 +827,8 @@ Value Search::Worker::search(
     ss->statScore              = 0;
     (ss + 2)->cutoffCnt        = 0;
     (ss + 1)->priorNMPFailHigh = 0;
+    ss->failHighMove           = Move::none();
+    Move singAltMove           = Move::none();
 
     const auto correctionValue = correction_value(*this, pos, ss);
 
@@ -923,13 +925,25 @@ Value Search::Worker::search(
 
                     // Check that the ttValue after the tt move would also trigger a cutoff
                     if (!is_valid(ttDataNext.value))
+                    {
+                        if (ttData.value >= beta)
+                            ss->failHighMove = ttData.move;
                         return ttData.value;
+                    }
 
                     if ((ttData.value >= beta) == (-ttDataNext.value >= beta))
+                    {
+                        if (ttData.value >= beta)
+                            ss->failHighMove = ttData.move;
                         return ttData.value;
+                    }
                 }
                 else
+                {
+                    if (ttData.value >= beta)
+                        ss->failHighMove = ttData.move;
                     return ttData.value;
+                }
             }
         }
         // Case B: No cutoff, but depth was sufficient, so the bound points the wrong way.
@@ -1129,7 +1143,10 @@ Value Search::Worker::search(
                                probCutDepth + 1, move, unadjustedStaticEval, tt.generation());
 
                 if (!is_decisive(value))
+                {
+                    ss->failHighMove = move;
                     return value - (probCutBeta - beta);
+                }
             }
         }
     }
@@ -1198,7 +1215,7 @@ moves_loop:  // When in check, search starts here
 
         // Step 15. Pruning at shallow depths.
         // Depth conditions are important for mate finding.
-        if (!rootNode && pos.non_pawn_material(us) && !is_loss(bestValue))
+        if (!rootNode && pos.non_pawn_material(us) && !is_loss(bestValue) && move != singAltMove)
         {
             // Skip quiet moves if movecount exceeds our threshold
             if (moveCount >= (3 + depth * depth) / (2 - improving))
@@ -1333,10 +1350,20 @@ moves_loop:  // When in check, search starts here
             // if the ttMove is singular or can do a multi-cut, so we reduce the
             // ttMove in favor of other moves based on some conditions:
 
-            // If the ttMove is assumed to fail high over current beta or
-            // if we are on a cutNode
-            else if (ttData.value >= beta || cutNode)
-                extension = -3;
+            else
+            {
+                if (ss->failHighMove.is_ok() && ss->failHighMove != move)
+                {
+                    singAltMove = ss->failHighMove;
+                    mp.set_secondary_move(singAltMove);
+                }
+                ss->failHighMove = Move::none();
+
+                // If the ttMove is assumed to fail high over current beta or
+                // if we are on a cutNode
+                if (ttData.value >= beta || cutNode)
+                    extension = -3;
+            }
         }
 
         u64 nodeCount = rootNode ? u64(nodes) : 0;
@@ -1377,6 +1404,9 @@ moves_loop:  // When in check, search starts here
             // For first picked move (ttMove) reduce reduction
             else if (move == ttData.move)
                 r -= 1909;
+
+            if (move == singAltMove)
+                r -= 1600;
 
             if (capture)
                 ss->statScore =
@@ -1575,6 +1605,7 @@ moves_loop:  // When in check, search starts here
                 if (value >= beta)
                 {
                     // (*Scaler) Infrequent and small updates scale well
+                    ss->failHighMove = move;
                     ss->cutoffCnt += (extension < 2) || PvNode;
                     assert(value >= beta);  // Fail high
                     break;
