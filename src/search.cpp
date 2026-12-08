@@ -128,6 +128,16 @@ void update_correction_history(const Position& pos,
     shared.minor_piece_correction_entry(pos).minor << bonus * 144 / 128;
     shared.nonpawn_correction_entry<WHITE>(pos).nonPawnWhite << bonus * nonPawnWeight / 128;
     shared.nonpawn_correction_entry<BLACK>(pos).nonPawnBlack << bonus * nonPawnWeight / 128;
+    if (const u64 mask = ss->cmacMask)
+    {
+        auto&     w    = workerThread.cmacW[pos.side_to_move()];
+        const int step = bonus / 2;
+        for (int b = 0; b < 6; ++b)
+        {
+            i16& v = w[b][(mask >> (b * 8)) & 255u];
+            v      = i16(std::clamp(int(v) - int(v) / 64 + step, -1024, 1024));
+        }
+    }
 
     if (m.is_ok())
     {
@@ -727,6 +737,8 @@ void Search::Worker::clear() {
                         h.fill(-553);
 
     ttMoveHistory = -40;
+    std::memset(cmacW, 0, sizeof(cmacW));
+    std::memset(cmacCache, 0, sizeof(cmacCache));
 
     for (auto& to : continuationCorrectionHistory)
         for (auto& h : to)
@@ -846,27 +858,26 @@ Value Search::Worker::search(
 
     // Skip early pruning when in check
     if (ss->inCheck)
+    {
+        ss->cmacMask   = 0;
         ss->staticEval = eval = (ss - 2)->staticEval;
+    }
     else if (excludedMove)
         unadjustedStaticEval = eval = ss->staticEval;
     else if (ss->ttHit)
     {
-        // Never assume anything about values stored in TT
         unadjustedStaticEval = ttData.eval;
-        if (!is_valid(unadjustedStaticEval))
-            unadjustedStaticEval = evaluate(pos);
+        const int cmacCv     = cmac_eval(pos, posKey, true, unadjustedStaticEval, depth >= 2, ss);
+        ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue + cmacCv);
 
-        ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
-
-        // ttValue can be used as a better position evaluation
         if (is_valid(ttData.value)
             && (ttData.bound & (ttData.value > eval ? BOUND_LOWER : BOUND_UPPER)))
             eval = ttData.value;
     }
     else
     {
-        unadjustedStaticEval = evaluate(pos);
-        ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
+        const int cmacCv = cmac_eval(pos, posKey, false, unadjustedStaticEval, depth >= 2, ss);
+        ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue + cmacCv);
 
         // Static evaluation is saved as it was before adjustment by correction history
         ttWriter.write(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_UNSEARCHED, Move::none(),
@@ -1941,8 +1952,30 @@ TimePoint Search::Worker::elapsed() const {
 
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
-Value Search::Worker::evaluate(const Position& pos) {
-    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+Value Search::Worker::evaluate(const Position& pos, u64* outPolytope) {
+    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable, outPolytope);
+}
+
+int Search::Worker::cmac_eval(const Position& pos, Key posKey, bool ttHit, Value& unadj, bool deep, Stack* ss) {
+    const u64 tag = (u64(posKey >> 48) | 1ULL) << 48;
+    u64       e   = 0;
+    if (!ttHit || !is_valid(unadj))
+    {
+        u64 raw = 0;
+        unadj   = evaluate(pos, &raw);
+        e       = tag | (raw & 0x0000FFFFFFFFFFFFULL);
+        if (deep)
+            cmacCache[posKey & 2047u] = e;
+    }
+    else if (const u64 c = cmacCache[posKey & 2047u]; (c & 0xFFFF000000000000ULL) == tag)
+        e = c;
+    ss->cmacMask = e;
+    if (!e)
+        return 0;
+    const auto& w = cmacW[pos.side_to_move()];
+    const int   sum = w[0][e & 255u] + w[1][(e >> 8) & 255u] + w[2][(e >> 16) & 255u]
+                    + w[3][(e >> 24) & 255u] + w[4][(e >> 32) & 255u] + w[5][(e >> 40) & 255u];
+    return std::clamp(sum, -3200, 3200) * 4096;
 }
 
 namespace {

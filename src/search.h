@@ -131,6 +131,7 @@ struct Stack {
     int                         cutoffCnt;
     int                         reduction;
     int                         priorNMPFailHigh;
+    u64                         cmacMask;
 };
 
 
@@ -335,7 +336,9 @@ class Worker {
     CapturePieceToHistory           captureHistory;
     CorrectionHistory<Continuation> continuationCorrectionHistory;
 
-    TTMoveHistory    ttMoveHistory;
+    TTMoveHistory          ttMoveHistory;
+    alignas(64) i16        cmacW[COLOR_NB][6][256]{};
+    alignas(64) u64        cmacCache[2048]{};
     SharedHistories& sharedHistory;
     ContinuationHistory (&continuationHistory)[2][2];
 
@@ -368,7 +371,8 @@ class Worker {
 
     TimePoint elapsed() const;
 
-    Value evaluate(const Position&);
+    Value evaluate(const Position&, u64* outPolytope = nullptr);
+    int   cmac_eval(const Position& pos, Key posKey, bool ttHit, Value& unadj, bool deep, Stack* ss);
 
     LimitsType limits;
 
