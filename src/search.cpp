@@ -1717,7 +1717,7 @@ moves_loop:  // When in check, search starts here
         const bool exactPv     = PvNode && bestMove && bestValue < beta;
         const bool contradicts = exactPv || ((bestValue > ss->staticEval) == bool(bestMove));
         const int  target      = contradicts ? std::min(std::abs(int(bestValue - ss->staticEval)), 512) : 0;
-        const int  weight      = std::min(12 + depth * 8, 96) >> (!contradicts);
+        const int  weight      = 96 >> (!contradicts);
         update_volatility_history(pos, *this, target * 16, weight);
     }
 
