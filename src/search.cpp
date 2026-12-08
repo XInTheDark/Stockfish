@@ -909,6 +909,9 @@ Value Search::Worker::search(
                     update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq, -2240);
             }
 
+            if (ttData.value >= beta)
+                ss->refutation = ttData.move;
+
             // Partial workaround for the graph history interaction problem.
             // For high rule50 counts don't produce transposition table cutoffs.
             if (pos.rule50_count() < 96)
@@ -1152,7 +1155,8 @@ moves_loop:  // When in check, search starts here
 
     value = bestValue;
 
-    int moveCount = 0;
+    int  moveCount = 0;
+    Move lastRef   = Move::none();
 
     // Step 14. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
@@ -1195,6 +1199,11 @@ moves_loop:  // When in check, search starts here
         // (*Scaler) Larger values scale well.
         if (ss->ttPv)
             r += 958;
+
+        // Decrease reduction for moves that evade or capture the piece
+        // which refuted the last failing sibling
+        if (lastRef && (move.from_sq() == lastRef.to_sq() || move.to_sq() == lastRef.from_sq()))
+            r -= 1400;
 
         // Step 15. Pruning at shallow depths.
         // Depth conditions are important for mate finding.
@@ -1342,6 +1351,7 @@ moves_loop:  // When in check, search starts here
         u64 nodeCount = rootNode ? u64(nodes) : 0;
 
         // Step 17. Make the move
+        (ss + 1)->refutation = Move::none();
         do_move(pos, move, givesCheck, capture, *ss);
 
         // Add extension to new depth
@@ -1473,6 +1483,9 @@ moves_loop:  // When in check, search starts here
 
         // Step 21. Undo move
         undo_move(pos, move);
+
+        if (value <= alpha && (ss + 1)->refutation)
+            lastRef = (ss + 1)->refutation;
 
         assert(value > -VALUE_INFINITE && value < VALUE_INFINITE);
 
@@ -1658,6 +1671,9 @@ moves_loop:  // When in check, search starts here
 
     if (PvNode)
         bestValue = std::min(bestValue, maxValue);
+
+    if (bestValue >= beta)
+        ss->refutation = bestMove;
 
     // If no good move is found and the previous position was ttPv, then the previous
     // opponent move is probably good and the new position is added to the search tree.
@@ -1913,6 +1929,9 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
     if (!is_decisive(bestValue) && bestValue > beta)
         bestValue = (482 * bestValue + 542 * beta) / 1024;
+
+    if (bestValue >= beta)
+        ss->refutation = bestMove;
 
     // Step 10. Save gathered info in transposition table. The static evaluation
     // is saved as it was before adjustment by correction history.
