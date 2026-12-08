@@ -1152,7 +1152,8 @@ moves_loop:  // When in check, search starts here
 
     value = bestValue;
 
-    int moveCount = 0;
+    int   moveCount    = 0;
+    Value searchedBest = -VALUE_INFINITE;
 
     // Step 14. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
@@ -1394,6 +1395,14 @@ moves_loop:  // When in check, search starts here
             // Decrease/increase reduction for moves with a good/bad history
             r -= ss->statScore * 429 / 4096;
 
+            if (!PvNode && depth < 15 && !is_decisive(alpha) && !is_loss(searchedBest))
+            {
+                int gap = alpha - searchedBest; // not bestValue because it's modified
+                int lg  = gap ? std::clamp(int(msb(Bitboard(gap))), 2, 8) - 4 : -1;
+                // r += lg * (480 - 32 * depth);
+                r += (32 * lg + 3 * depth - 24) * (15 - depth);
+            }
+
             if (!capture && !is_decisive(alpha))
                 r += 3 * std::clamp(alpha - eval, -64, 96);
 
@@ -1559,6 +1568,8 @@ moves_loop:  // When in check, search starts here
         // alpha (but not beta).
         int inc = (value == bestValue && ss->ply + 2 >= rootDepth && (int(nodes) & 14) == 0
                    && !is_win(std::abs(value) + 1));
+
+        searchedBest = std::max(searchedBest, value);
 
         if (value + inc > bestValue)
         {
