@@ -197,6 +197,7 @@ void Search::Worker::ensure_network_replicated() {
 }
 
 void Search::Worker::start_searching() {
+    onlineLmr.new_search();
 
     accumulatorStack.reset();
 
@@ -712,6 +713,7 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 // Reset histories, usually before a new game
 void Search::Worker::clear() {
     mainHistory.fill(-5);
+    onlineLmr.clear();
     captureHistory.fill(-731);
 
     // Each thread clears its part of the dynamically-sized shared histories.
@@ -1186,6 +1188,7 @@ moves_loop:  // When in check, search starts here
         newDepth = depth - 1;
 
         int r = reduction(improving, depth, moveCount);
+        int qMainH = 0, qCntH0 = 0, qCntH1 = 0;
 
         // Decrease reduction for PvNodes
         if (PvNode)
@@ -1386,10 +1389,12 @@ moves_loop:  // When in check, search starts here
                                        [type_of(pos.captured_piece())])
                   / 128;
             else
-                ss->statScore = (2236 * mainHistory[us][move.raw()]
-                                 + 1160 * (*contHist[0])[movedPiece][move.to_sq()]
-                                 + 1082 * (*contHist[1])[movedPiece][move.to_sq()])
-                              / 1024;
+            {
+                qMainH        = mainHistory[us][move.raw()];
+                qCntH0        = (*contHist[0])[movedPiece][move.to_sq()];
+                qCntH1        = (*contHist[1])[movedPiece][move.to_sq()];
+                ss->statScore = (2236 * qMainH + 1160 * qCntH0 + 1082 * qCntH1) / 1024;
+            }
 
             // Decrease/increase reduction for moves with a good/bad history
             r -= ss->statScore * 429 / 4096;
@@ -1409,16 +1414,42 @@ moves_loop:  // When in check, search starts here
         // Apply the computed LMR
         if (depth >= 2 && moveCount > 1)
         {
+            alignas(64) float lmrFeat[OnlineLmrLearner::DIM] = {
+              1.0f,
+              std::clamp(float(r) * (1.0f / 4096.0f), -2.0f, 3.0f),
+              float(std::min(int(depth), 20)) * 0.1f,
+              float(std::min(moveCount, 32)) * (1.0f / 16.0f),
+              float(moveCount <= 3),
+              std::clamp(float(ss->statScore) * (1.0f / 8192.0f), -2.0f, 2.0f),
+              std::clamp(float(eval - alpha) * (1.0f / 256.0f), -2.0f, 2.0f),
+              std::clamp(float(qMainH) * (1.0f / 8192.0f), -2.0f, 2.0f),
+              std::clamp(float(qCntH0) * (1.0f / 8192.0f), -2.0f, 2.0f),
+              std::clamp(float(qCntH1) * (1.0f / 8192.0f), -2.0f, 2.0f),
+              float(PvNode),
+              float(cutNode),
+              float(ss->ttPv),
+              float(improving),
+              float(capture),
+              float(givesCheck),
+            };
+            int   lmrDeltaR = 0;
+            float lmrPredP  = 0.04f;
+            onlineLmr.predict(lmrFeat, lmrDeltaR, lmrPredP);
+            const int rAdj = r + lmrDeltaR;
+
             // In general we want to cap the LMR depth search at newDepth, but when
             // reduction is negative, we allow this move a limited search extension
             // beyond the first move depth. To avoid search explosion, extensions
             // are not allowed deep, relative to rootDepth, in the search tree.
             Depth d =
-              std::max(1, newDepth + std::min(-r / 1024, ss->ply < 2 * rootDepth ? 2 : 0)) + PvNode;
+              std::max(1, newDepth + std::min(-rAdj / 1024, ss->ply < 2 * rootDepth ? 2 : 0)) + PvNode;
 
             ss->reduction = newDepth - d;
             value         = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, d, true);
             ss->reduction = 0;
+
+            if (d < newDepth)
+                onlineLmr.update(lmrFeat, lmrPredP, value > alpha);
 
             // Do a full-depth search when reduced LMR search fails high
             // (*Scaler) Shallower searches here don't scale well

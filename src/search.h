@@ -32,6 +32,7 @@
 #include <cstring>
 
 #include "history.h"
+#include "online_lmr.h"
 #include "misc.h"
 #include "nnue/nnue_accumulator.h"
 #include "numa.h"
@@ -336,6 +337,7 @@ class Worker {
     CorrectionHistory<Continuation> continuationCorrectionHistory;
 
     TTMoveHistory    ttMoveHistory;
+    OnlineLmrLearner onlineLmr;
     SharedHistories& sharedHistory;
     ContinuationHistory (&continuationHistory)[2][2];
 
