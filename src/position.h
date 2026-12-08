@@ -135,6 +135,8 @@ class Position {
     void
     do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHistories* worker = nullptr);
     void undo_move(Move m);
+    void undo_board(const DirtyPiece& dp);
+    void redo_board(const DirtyPiece& dp, DirtyThreats* const dts);
     void do_null_move();
     void undo_null_move();
 
@@ -431,7 +433,6 @@ inline void Position::swap_piece(Square s, Piece pc, DirtyThreats* const dts) {
 }
 
 inline void Position::do_move(Move m) {
-    new (&scratchDirties.dirtyThreats) DirtyThreats;
     do_move(m, gives_check(m), scratchDirties);
 }
 

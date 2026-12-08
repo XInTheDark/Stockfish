@@ -931,7 +931,6 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     st->repWindow = std::min(st->repWindow + 1, MAX_HIST - 1);
 
     auto& dpps = dirties.dirtyPawnPairs;
-    auto& dts  = dirties.dirtyThreats;
     auto& dp   = dirties.dirtyPiece;
 
     dpps.before[WHITE] = pieces(WHITE, PAWN);
@@ -959,7 +958,7 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
         assert(captured == make_piece(us, ROOK));
 
         Square rfrom, rto;
-        do_castling<true>(us, from, to, rfrom, rto, &dts, &dp);
+        do_castling<true>(us, from, to, rfrom, rto, nullptr, &dp);
 
         k ^= Zobrist::psq[captured][rfrom] ^ Zobrist::psq[captured][rto];
         st->nonPawnKey[us] ^= Zobrist::psq[captured][rfrom] ^ Zobrist::psq[captured][rto];
@@ -984,7 +983,7 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
                 assert(piece_on(capsq) == make_piece(them, PAWN));
 
                 // Update board and piece lists in ep case, normal captures are updated later
-                remove_piece(capsq, &dts);
+                remove_piece(capsq);
             }
 
             st->pawnKey ^= Zobrist::psq[captured][capsq];
@@ -1116,15 +1115,15 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
 
         if (captured && m.type_of() != EN_PASSANT)
         {
-            remove_piece(from, &dts);
-            swap_piece(to, toPc, &dts);
+            remove_piece(from);
+            swap_piece(to, toPc);
         }
         else if (pc == toPc)
-            move_piece(from, to, &dts);
+            move_piece(from, to);
         else
         {
-            remove_piece(from, &dts);
-            put_piece(toPc, to, &dts);
+            remove_piece(from);
+            put_piece(toPc, to);
         }
     }
 
@@ -1227,6 +1226,68 @@ void Position::undo_move(Move m) {
     --gamePly;
 
     assert(pos_is_ok());
+}
+
+// Reverts the board changes of a move, as given by its DirtyPiece, without
+// touching the StateInfo. Used with redo_board() to compute threat changes lazily.
+void Position::undo_board(const DirtyPiece& dp) {
+
+    if (dp.to != SQ_NONE && dp.add_sq != SQ_NONE)  // Castling
+    {
+        remove_piece(dp.to);
+        remove_piece(dp.add_sq);
+        put_piece(dp.pc, dp.from);
+        put_piece(dp.add_pc, dp.remove_sq);
+        return;
+    }
+
+    const Square to = dp.to != SQ_NONE ? dp.to : dp.add_sq;
+
+    if (dp.remove_sq == to)
+        swap_piece(to, dp.remove_pc);
+    else
+        remove_piece(to);
+
+    put_piece(dp.pc, dp.from);
+
+    if (dp.remove_sq != SQ_NONE && dp.remove_sq != to)
+        put_piece(dp.remove_pc, dp.remove_sq);
+}
+
+// Replays the board changes of a move in the same order as do_move(), collecting
+// the threat feature changes (used by NNUE) that do_move() does not compute,
+// because many nodes never evaluate.
+void Position::redo_board(const DirtyPiece& dp, DirtyThreats* const dts) {
+
+    if (dp.to != SQ_NONE && dp.add_sq != SQ_NONE)  // Castling
+    {
+        remove_piece(dp.from, dts);
+        remove_piece(dp.remove_sq, dts);
+        put_piece(dp.pc, dp.to, dts);
+        put_piece(dp.add_pc, dp.add_sq, dts);
+        return;
+    }
+
+    const Square to   = dp.to != SQ_NONE ? dp.to : dp.add_sq;
+    const Piece  toPc = dp.to != SQ_NONE ? dp.pc : dp.add_pc;
+
+    if (dp.remove_sq == to)
+    {
+        remove_piece(dp.from, dts);
+        swap_piece(to, toPc, dts);
+        return;
+    }
+
+    if (dp.remove_sq != SQ_NONE)  // En passant
+        remove_piece(dp.remove_sq, dts);
+
+    if (dp.pc == toPc)
+        move_piece(dp.from, to, dts);
+    else
+    {
+        remove_piece(dp.from, dts);
+        put_piece(toPc, to, dts);
+    }
 }
 
 inline void add_dirty_threat(DirtyThreats* const dts,

@@ -79,7 +79,8 @@ void AccumulatorStack::reset() noexcept {
     new (&accumulators[0].dirtyThreats) DirtyThreats;
     new (&accumulators[0].dirtyPawnPairs) DirtyPawnPairs;
     accumulators[0].computed.fill(false);
-    size = 1;
+    size        = 1;
+    threatsFrom = 1;
 }
 
 Dirties& AccumulatorStack::push(const Position& pos) noexcept {
@@ -93,9 +94,19 @@ Dirties& AccumulatorStack::push(const Position& pos) noexcept {
     return st;
 }
 
+void AccumulatorStack::compute_threats(Position& pos) noexcept {
+    for (usize i = size; i-- > threatsFrom;)
+        pos.undo_board(accumulators[i].dirtyPiece);
+
+    for (; threatsFrom < size; ++threatsFrom)
+        pos.redo_board(accumulators[threatsFrom].dirtyPiece,
+                       &accumulators[threatsFrom].dirtyThreats);
+}
+
 void AccumulatorStack::pop() noexcept {
     assert(size > 1);
     size--;
+    threatsFrom = std::min(threatsFrom, size);
 }
 
 void AccumulatorStack::evaluate(const Position&           pos,

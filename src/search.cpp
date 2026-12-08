@@ -1941,7 +1941,8 @@ TimePoint Search::Worker::elapsed() const {
 
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
-Value Search::Worker::evaluate(const Position& pos) {
+Value Search::Worker::evaluate(Position& pos) {
+    accumulatorStack.materialize_threats(pos);
     return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
 }
 

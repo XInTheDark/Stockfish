@@ -102,6 +102,13 @@ class AccumulatorStack {
     Dirties& push(const Position& pos) noexcept;
     void     pop() noexcept;
 
+    // Threat changes are computed only before an evaluation, for all moves
+    // made since the last one, see Position::redo_board().
+    void materialize_threats(Position& pos) noexcept {
+        if (threatsFrom < size)
+            compute_threats(pos);
+    }
+
     void evaluate(const Position&           pos,
                   const FeatureTransformer& featureTransformer,
                   // Silence spurious warning on GCC 10
@@ -109,6 +116,8 @@ class AccumulatorStack {
 
    private:
     [[nodiscard]] AccumulatorState& mut_latest() noexcept;
+
+    void compute_threats(Position& pos) noexcept;
 
     void evaluate_side(Color                     perspective,
                        const Position&           pos,
@@ -136,7 +145,8 @@ class AccumulatorStack {
                                          usize                     black_begin) noexcept;
 
     std::array<AccumulatorState, MaxSize> accumulators;
-    usize                                 size = 1;
+    usize                                 size        = 1;
+    usize                                 threatsFrom = 1;
 };
 
 }  // namespace Stockfish::Eval::NNUE
