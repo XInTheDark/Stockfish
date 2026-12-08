@@ -49,17 +49,19 @@ struct TTData {
     Depth depth;
     Bound bound;
     bool  is_pv;
+    int   cost;  // Coarse relative subtree size, see subtree_cost() in search.cpp
 
     TTData() = delete;
 
     // clang-format off
-    TTData(Move m, Value v, Value ev, Depth d, Bound b, bool pv) :
+    TTData(Move m, Value v, Value ev, Depth d, Bound b, bool pv, int c) :
         move(m),
         value(v),
         eval(ev),
         depth(d),
         bound(b),
-        is_pv(pv) {}
+        is_pv(pv),
+        cost(c) {}
     // clang-format on
 };
 
@@ -69,7 +71,8 @@ struct TTData {
 // important than the old.
 struct TTWriter {
    public:
-    void write(Key k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, u8 generation8);
+    void
+    write(Key k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, u8 generation8, int cost = 3);
     void penalize(int penalty);  // decrement stored depth by the penalty
 
    private:

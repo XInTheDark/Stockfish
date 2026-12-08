@@ -45,7 +45,8 @@ namespace Stockfish {
 // value      16 bit
 // evaluation 16 bit
 //
-// The 21-bit keys are packed separately in Cluster::keys.
+// The 18-bit keys are packed separately in Cluster::keys, together with a 3-bit
+// coarse subtree cost per entry (see subtree_cost() in search.cpp).
 //
 // We use `bool(depth8)` as the cheap internal occupancy check, corresponding
 // to `depth == DEPTH_NONE` externally, so we offset the internal depth by DEPTH_NONE.
@@ -63,13 +64,14 @@ struct TTEntry {
 
     // Extract data from the TT entry. We have to convert TT internal bitfields
     // to external types.
-    TTData read() const {
+    TTData read(int cost) const {
         return TTData{Move(move16),
                       Value(value16),
                       Value(eval16),
                       Depth(DEPTH_NONE + depth8),
                       Bound((genBound8 & BOUND_MASK) >> BOUND_SHIFT),
-                      bool(genBound8 & PV_MASK)};
+                      bool(genBound8 & PV_MASK),
+                      cost};
     }
 
     // Check if the TT entry is occupied
@@ -96,12 +98,16 @@ struct TTEntry {
 // prefetched when possible.
 
 static constexpr int ClusterSize = 3;
-static constexpr int KeyBits     = 21;
+static constexpr int KeyBits     = 18;
 static constexpr u64 KeyMask     = (1ULL << KeyBits) - 1;
+static constexpr int CostShift   = ClusterSize * KeyBits;
+static constexpr u64 CostMask    = 7;
+
+inline int entry_cost(u64 keys, int i) { return int((keys >> (CostShift + 3 * i)) & CostMask); }
 
 struct Cluster {
-    // keys contains the low 21 bits of the Zobrist keys of the 3 TT entries in this cluster,
-    // packed together into 63 bits of an u64
+    // keys contains the low 18 bits of the Zobrist keys of the 3 TT entries in this cluster,
+    // packed together into 54 bits of an u64, followed by a 3-bit subtree cost per entry
     RelaxedAtomic<u64> keys;
     TTEntry            entry[ClusterSize];
 };
@@ -112,7 +118,7 @@ static_assert(sizeof(Cluster) == 32, "Suboptimal Cluster size");
 // an old position. The update is non-atomic and can be racy. We convert external
 // types to internal bitfields.
 void TTWriter::write(
-  Key k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, u8 curr_generation) {
+  Key k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, u8 curr_generation, int cost) {
 
     const int shift   = KeyBits * index;
     const u64 keys    = cluster->keys;
@@ -131,7 +137,9 @@ void TTWriter::write(
         assert(d - DEPTH_NONE < 256);
         assert(curr_generation <= GENERATION_MASK);  // TT::new_search() plays nice
 
-        cluster->keys   = keys ^ (keyDiff << shift);
+        const int costShift = CostShift + 3 * index;
+        cluster->keys       = ((keys ^ (keyDiff << shift)) & ~(CostMask << costShift))
+                      | (u64(cost) << costShift);
         entry.depth8    = u8(d - DEPTH_NONE);
         entry.genBound8 = u8(curr_generation | b << BOUND_SHIFT | u8(pv) << PV_SHIFT);
         entry.value16   = i16(v);
@@ -267,24 +275,24 @@ std::tuple<bool, TTData, TTWriter> TranspositionTable::probe(const Key key) cons
 
     Cluster* const cluster = get_cluster(key);
     auto&          tte     = cluster->entry;
-    const u64      key21   = key & KeyMask;  // Use the low 21 bits as key inside the cluster
+    const u64      key18   = key & KeyMask;  // Use the low 18 bits as key inside the cluster
 
     constexpr u64 KeyLsb  = 1ULL | (1ULL << KeyBits) | (1ULL << 2 * KeyBits);
     constexpr u64 KeyMsb  = KeyLsb << (KeyBits - 1);
     const u64     keys    = cluster->keys;
-    const u64     keyXors = keys ^ (KeyLsb * key21);
+    const u64     keyXors = keys ^ (KeyLsb * key18);
     // This bit twiddling trick will produce a one in the last (=most significant) bit of
-    // the first 21bit block matching key21. The bits before that first matching block will
+    // the first 18bit block matching key18. The bits before that first matching block will
     // be all zeros, but after the first matching block there could be garbage.
     const u64 matches = (keyXors - KeyLsb) & ~keyXors & KeyMsb;
 
     if (matches)
     {
-        static_assert(KeyBits == 21, "Index computation below assumes KeyBits == 21");
+        static_assert(KeyBits == 18, "Index computation below assumes KeyBits == 18");
         const int i = (int(lsb(matches)) >> 4) - 1;
         // This gap is the main place for read races.
         // After `read()` completes that copy is final, but may be self-inconsistent.
-        return {tte[i].is_occupied(), tte[i].read(), TTWriter(cluster, i)};
+        return {tte[i].is_occupied(), tte[i].read(entry_cost(keys, i)), TTWriter(cluster, i)};
     }
 
     // Find an entry to be replaced according to the replacement strategy
@@ -300,7 +308,7 @@ std::tuple<bool, TTData, TTWriter> TranspositionTable::probe(const Key key) cons
         }
     }
 
-    return {false, TTData{Move::none(), VALUE_NONE, VALUE_NONE, DEPTH_NONE, BOUND_NONE, false},
+    return {false, TTData{Move::none(), VALUE_NONE, VALUE_NONE, DEPTH_NONE, BOUND_NONE, false, 3},
             TTWriter(cluster, replace)};
 }
 

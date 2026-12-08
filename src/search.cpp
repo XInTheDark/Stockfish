@@ -141,6 +141,11 @@ void update_correction_history(const Position& pos,
 
 // Add a small random component to draw evaluations to avoid 3-fold blindness
 Value value_draw(usize nodes) { return VALUE_DRAW - 1 + Value(nodes & 0x2); }
+
+// Coarse log2 size of a subtree relative to the typical size at its depth,
+// mapped to 0..7 with 3 being typical.
+int subtree_cost(u64 n, Depth d) { return std::clamp(int(msb(n + 1)) - 2 * d / 5 + 3, 0, 7); }
+
 Value value_to_tt(Value v, int ply);
 Value value_from_tt(Value v, int ply, int r50c);
 void  update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus);
@@ -779,6 +784,8 @@ Value Search::Worker::search(
     SearchedList capturesSearched;
     SearchedList quietsSearched;
 
+    const u64 nodesStart = nodes;
+
     // Step 1. Initialize node
     ss->inCheck   = pos.checkers();
     priorCapture  = pos.captured_piece();
@@ -887,6 +894,12 @@ Value Search::Worker::search(
         depth++;
     if (priorReduction >= 2 && depth >= 2 && ss->staticEval + (ss - 1)->staticEval > 166)
         depth--;
+
+    // Hindsight adjustment of reductions based on the subtree cost of the previous
+    // search of this node. Unusually large subtrees often hide a fail high of the
+    // reduced search, unusually small ones rarely do.
+    if (priorReduction >= 1 && ttHit && ttData.depth >= 1)
+        depth += (ttData.cost >= 6) - (ttData.cost <= 1 && depth >= 2);
 
     // Step 6. At non-PV nodes we check for an early TT cutoff. Note that we
     //         always check the validity of the TT value because of access races.
@@ -1126,7 +1139,8 @@ Value Search::Worker::search(
             {
                 // Save ProbCut data into transposition table
                 ttWriter.write(posKey, value_to_tt(value, ss->ply), ss->ttPv, BOUND_LOWER,
-                               probCutDepth + 1, move, unadjustedStaticEval, tt.generation());
+                               probCutDepth + 1, move, unadjustedStaticEval, tt.generation(),
+                               subtree_cost(nodes - nodesStart, probCutDepth + 1));
 
                 if (!is_decisive(value))
                     return value - (probCutBeta - beta);
@@ -1672,7 +1686,7 @@ moves_loop:  // When in check, search starts here
                        : PvNode && bestMove ? BOUND_EXACT
                                             : BOUND_UPPER,
                        moveCount != 0 ? depth : std::min(MAX_PLY - 1, depth + 6), bestMove,
-                       unadjustedStaticEval, tt.generation());
+                       unadjustedStaticEval, tt.generation(), subtree_cost(nodes - nodesStart, depth));
 
     // Adjust correction history if the best move is not a capture and
     // the error direction matches whether we are above/below bounds.
