@@ -99,6 +99,7 @@ int correction_value(const Worker& w, const Position& pos, const Stack* const ss
     const int   micv   = shared.minor_piece_correction_entry(pos).minor;
     const int   wnpcv  = shared.nonpawn_correction_entry<WHITE>(pos).nonPawnWhite;
     const int   bnpcv  = shared.nonpawn_correction_entry<BLACK>(pos).nonPawnBlack;
+    const int   kpcv   = shared.king_pawn_correction_entry(pos).kingPawn;
     const int   cntcv =
       m.is_ok()
           ? 8335 * (*(ss - 2)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
@@ -106,7 +107,28 @@ int correction_value(const Worker& w, const Position& pos, const Stack* const ss
             + 6237 * (*(ss - 6)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
           : 76511;
 
-    return 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
+    return 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + 9000 * kpcv + cntcv;
+}
+
+// Expected magnitude of the corrected static eval error (in cp, minus a neutral
+// 100cp) for the current pawn structure and king placement. Correction history
+// only tracks the mean error, which cancels out in volatile positions.
+int volatility_delta(const Worker& w, const Position& pos) {
+    const auto& shared = w.sharedHistory;
+    const int   vol    = shared.pawn_correction_entry(pos).volatility
+                  + shared.king_pawn_correction_entry(pos).volatility;
+    return std::clamp(vol / 32 - 100, -70, 180);
+}
+
+void update_volatility(const Position& pos, Search::Worker& workerThread, int target, int weight) {
+    auto& shared = workerThread.sharedHistory;
+    for (auto* e : {&shared.pawn_correction_entry(pos), &shared.king_pawn_correction_entry(pos)})
+    {
+        const int v     = e->volatility;
+        const int delta = (16 * target - v) * weight / 512;
+        if (delta)
+            e->volatility = i16(v + delta);
+    }
 }
 
 // Add correctionHistory value to raw staticEval and guarantee evaluation
@@ -128,6 +150,7 @@ void update_correction_history(const Position& pos,
     shared.minor_piece_correction_entry(pos).minor << bonus * 144 / 128;
     shared.nonpawn_correction_entry<WHITE>(pos).nonPawnWhite << bonus * nonPawnWeight / 128;
     shared.nonpawn_correction_entry<BLACK>(pos).nonPawnBlack << bonus * nonPawnWeight / 128;
+    shared.king_pawn_correction_entry(pos).kingPawn << bonus;
 
     if (m.is_ok())
     {
@@ -829,6 +852,7 @@ Value Search::Worker::search(
     (ss + 1)->priorNMPFailHigh = 0;
 
     const auto correctionValue = correction_value(*this, pos, ss);
+    const int  volDelta        = volatility_delta(*this, pos);
 
     // Step 4. Transposition table lookup
     excludedMove                   = ss->excludedMove;
@@ -1026,7 +1050,7 @@ Value Search::Worker::search(
 
         Value futilityMargin = futilityMult * depth
                              - (2790 * improving + 316 * opponentWorsening) * futilityMult / 1024
-                             + std::abs(correctionValue) / 187260;
+                             + std::abs(correctionValue) / 187260 + volDelta * (4 + depth) / 16;
 
         if (eval - futilityMargin >= beta)
             return (702 * beta + 322 * eval) / 1024;
@@ -1053,6 +1077,12 @@ Value Search::Worker::search(
         // Do not return unproven mate or TB scores
         if (nullValue >= beta && !is_win(nullValue))
         {
+            // The null move score is a lower bound, so it shows an eval underestimate
+            if (nullValue > ss->staticEval)
+                update_correction_history(
+                  pos, ss, *this,
+                  std::min(int(nullValue - ss->staticEval) * depth / 16, CORRECTION_HISTORY_LIMIT / 4));
+
             if (nmpMinPly || depth < 16)
             {
                 ++ss->priorNMPFailHigh;
@@ -1248,7 +1278,7 @@ moves_loop:  // When in check, search starts here
                 lmrDepth += history / lmr_divisor(depth);
 
                 Value futilityValue =
-                  ss->staticEval + 112 * lmrDepth + 86 * (ss->staticEval > alpha) + 152;
+                  ss->staticEval + 112 * lmrDepth + 86 * (ss->staticEval > alpha) + 152 + volDelta * 3 / 4;
 
                 // Futility pruning: parent node
                 // (*Scaler): Generally, more frequent futility pruning scales well
@@ -1293,7 +1323,7 @@ moves_loop:  // When in check, search starts here
 
             if (value < singularBeta)
             {
-                int corrValAdj   = std::abs(correctionValue) / 201447;
+                int corrValAdj   = std::abs(correctionValue) / 201447 + volDelta / 5;
                 int doubleMargin = -2 + 191 * PvNode - 161 * !ttCapture - corrValAdj
                                  - 383 * ttMoveHistory / 32768 - (ss->ply > rootDepth) * 37;
                 int tripleMargin = 70 + 267 * PvNode - 198 * !ttCapture + 79 * ss->ttPv - corrValAdj
@@ -1360,7 +1390,7 @@ moves_loop:  // When in check, search starts here
             r += 696;
 
             r -= moveCount * 70;
-            r -= std::abs(correctionValue) / 25622;
+            r -= std::abs(correctionValue) / 25622 + volDelta * 6;
 
             // Increase reduction for cut nodes
             if (cutNode)
@@ -1676,13 +1706,24 @@ moves_loop:  // When in check, search starts here
 
     // Adjust correction history if the best move is not a capture and
     // the error direction matches whether we are above/below bounds.
+    // Exact PV scores are informative in both directions.
+    const bool exactPv = PvNode && bestMove && bestValue < beta;
     if (!ss->inCheck && !(bestMove && pos.capture(bestMove))
-        && (bestValue > ss->staticEval) == bool(bestMove))
+        && ((bestValue > ss->staticEval) == bool(bestMove) || exactPv))
     {
         auto bonus =
           std::clamp(int(bestValue - ss->staticEval) * depth * (bestMove ? 12 : 19) / 128,
                      -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
         update_correction_history(pos, ss, *this, 1057 * bonus / 1024);
+    }
+
+    // Track the error magnitude whenever the search bound reveals it
+    if (!ss->inCheck && !excludedMove && !is_decisive(bestValue))
+    {
+        const bool informative = exactPv || (bestValue > ss->staticEval) == bool(bestMove);
+        update_volatility(pos, *this,
+                          informative ? std::min(std::abs(int(bestValue - ss->staticEval)), 512) : 0,
+                          std::min(12 + 8 * depth, 96) >> !informative);
     }
 
     // The search is now complete

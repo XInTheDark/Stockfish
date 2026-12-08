@@ -154,11 +154,13 @@ enum CorrHistType {
 };
 
 template<typename T, int D>
-struct CorrectionBundle {
+struct alignas(16) CorrectionBundle {
     StatsEntry<T, D, true> pawn[2];  // Indexed by queen exists
     StatsEntry<T, D, true> minor;
     StatsEntry<T, D, true> nonPawnWhite;
     StatsEntry<T, D, true> nonPawnBlack;
+    StatsEntry<T, D, true> kingPawn;
+    RelaxedAtomic<T>       volatility;  // EMA of |search score - corrected eval|, x16
 
     void fill(T val) {
         pawn[0]      = val;
@@ -166,8 +168,13 @@ struct CorrectionBundle {
         minor        = val;
         nonPawnWhite = val;
         nonPawnBlack = val;
+        kingPawn     = val;
+        volatility   = 1600;
     }
 };
+
+static_assert(sizeof(CorrectionBundle<i16, CORRECTION_HISTORY_LIMIT>) == 16,
+              "CorrectionBundle must be 16 bytes so that entries never split cache lines");
 
 namespace Detail {
 
@@ -235,6 +242,18 @@ struct SharedHistories {
     }
     const auto& minor_piece_correction_entry(const Position& pos) const {
         return correctionHistory[pos.minor_piece_key() & sizeMinus1];
+    }
+
+    // Pawn structure combined with both king squares
+    usize king_pawn_index(const Position& pos) const {
+        Key kings = 64 * pos.square<KING>(WHITE) + pos.square<KING>(BLACK) + 1;
+        return (pos.pawn_key() ^ kings * 0x9E3779B97F4A7C15ULL) & sizeMinus1;
+    }
+    auto& king_pawn_correction_entry(const Position& pos) {
+        return correctionHistory[king_pawn_index(pos)];
+    }
+    const auto& king_pawn_correction_entry(const Position& pos) const {
+        return correctionHistory[king_pawn_index(pos)];
     }
 
     template<Color c>

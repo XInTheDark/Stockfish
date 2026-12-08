@@ -1136,6 +1136,9 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
 
     sideToMove = ~sideToMove;
 
+    if (history)
+        prefetch(&history->king_pawn_correction_entry(*this));
+
     // Update king attacks used for fast check detection
     set_extra_bitboards();
 
