@@ -712,6 +712,7 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 // Reset histories, usually before a new game
 void Search::Worker::clear() {
     mainHistory.fill(-5);
+    onlinePolytope.clear();
     captureHistory.fill(-731);
 
     // Each thread clears its part of the dynamically-sized shared histories.
@@ -845,6 +846,7 @@ Value Search::Worker::search(
     Value unadjustedStaticEval = VALUE_NONE;
 
     // Skip early pruning when in check
+    ss->hasPoly = false;
     if (ss->inCheck)
         ss->staticEval = eval = (ss - 2)->staticEval;
     else if (excludedMove)
@@ -853,10 +855,26 @@ Value Search::Worker::search(
     {
         // Never assume anything about values stored in TT
         unadjustedStaticEval = ttData.eval;
+        int polyCorr         = 0;
         if (!is_valid(unadjustedStaticEval))
-            unadjustedStaticEval = evaluate(pos);
+        {
+            u64 rawPoly          = 0;
+            unadjustedStaticEval = evaluate(pos, &rawPoly);
+            if (depth >= 2)
+                onlinePolytope.store_polytope(posKey, rawPoly, ss->polyH0, ss->polyH1);
+            else
+                OnlineNnuePolytope::hash_polytope(rawPoly, ss->polyH0, ss->polyH1);
+            ss->hasPoly = true;
+            polyCorr    = onlinePolytope.lookup_correction(us, ss->polyH0, ss->polyH1);
+        }
+        else if (onlinePolytope.probe_cache(posKey, ss->polyH0, ss->polyH1))
+        {
+            ss->hasPoly = true;
+            polyCorr    = onlinePolytope.lookup_correction(us, ss->polyH0, ss->polyH1);
+        }
 
-        ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
+        ss->staticEval = eval =
+          to_corrected_static_eval(unadjustedStaticEval, correctionValue + polyCorr);
 
         // ttValue can be used as a better position evaluation
         if (is_valid(ttData.value)
@@ -865,8 +883,16 @@ Value Search::Worker::search(
     }
     else
     {
-        unadjustedStaticEval = evaluate(pos);
-        ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
+        u64 rawPoly          = 0;
+        unadjustedStaticEval = evaluate(pos, &rawPoly);
+        if (depth >= 2)
+            onlinePolytope.store_polytope(posKey, rawPoly, ss->polyH0, ss->polyH1);
+        else
+            OnlineNnuePolytope::hash_polytope(rawPoly, ss->polyH0, ss->polyH1);
+        ss->hasPoly = true;
+        int polyCorr = onlinePolytope.lookup_correction(us, ss->polyH0, ss->polyH1);
+        ss->staticEval = eval =
+          to_corrected_static_eval(unadjustedStaticEval, correctionValue + polyCorr);
 
         // Static evaluation is saved as it was before adjustment by correction history
         ttWriter.write(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_UNSEARCHED, Move::none(),
@@ -1321,6 +1347,8 @@ moves_loop:  // When in check, search starts here
                       std::clamp(int(value - ss->staticEval) * 704 / 1024,
                                  -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
                     update_correction_history(pos, ss, *this, 1098 * bonus / 1024);
+                    if (ss->hasPoly)
+                        onlinePolytope.update(us, ss->polyH0, ss->polyH1, 1098 * bonus / 1024);
                 }
 
                 return value;
@@ -1683,6 +1711,8 @@ moves_loop:  // When in check, search starts here
           std::clamp(int(bestValue - ss->staticEval) * depth * (bestMove ? 12 : 19) / 128,
                      -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
         update_correction_history(pos, ss, *this, 1057 * bonus / 1024);
+        if (ss->hasPoly)
+            onlinePolytope.update(us, ss->polyH0, ss->polyH1, 1057 * bonus / 1024);
     }
 
     // The search is now complete
@@ -1941,8 +1971,8 @@ TimePoint Search::Worker::elapsed() const {
 
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
-Value Search::Worker::evaluate(const Position& pos) {
-    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+Value Search::Worker::evaluate(const Position& pos, u64* outPolytope) {
+    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable, outPolytope);
 }
 
 namespace {

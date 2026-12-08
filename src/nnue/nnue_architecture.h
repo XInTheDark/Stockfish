@@ -94,7 +94,8 @@ struct NetworkArchitecture {
     }
 
     i32 propagate(const TransformedFeatureType* transformedFeatures,
-                  const NNZInfo<L1>&            nnzInfo) const {
+                  const NNZInfo<L1>&            nnzInfo,
+                  u64*                          outPolytope = nullptr) const {
         struct alignas(CacheLineSize) Buffer {
             alignas(CacheLineSize) typename decltype(fc_0)::OutputBuffer fc_0_out;
             alignas(CacheLineSize) typename decltype(ac_sqr_0)::OutputType
@@ -124,6 +125,51 @@ struct NetworkArchitecture {
 #endif
 
         fc_2.propagate(buffer.concat_buffer, buffer.fc_2_out);
+
+        if (outPolytope)
+        {
+            static_assert(FC_0_OUTPUTS == 32 && FC_1_OUTPUTS == 32);
+            const auto* p0 = buffer.concat_buffer + FC_0_OUTPUTS;
+            const auto* p1 = buffer.concat_buffer + FC_0_OUTPUTS * 2 + FC_1_OUTPUTS;
+#if defined(USE_AVX512)
+            const __m256i thr = _mm256_setzero_si256();
+            const __m256i v0  = _mm256_load_si256(reinterpret_cast<const __m256i*>(p0));
+            const __m256i v1  = _mm256_load_si256(reinterpret_cast<const __m256i*>(p1));
+            const u32     m0  = _mm256_cmpgt_epi8_mask(v0, thr);
+            const u32     m1  = _mm256_cmpgt_epi8_mask(v1, thr);
+            *outPolytope      = (u64(m1) << 32) | u64(m0);
+#elif defined(USE_AVX2)
+            const __m256i thr = _mm256_setzero_si256();
+            const __m256i v0  = _mm256_load_si256(reinterpret_cast<const __m256i*>(p0));
+            const __m256i v1  = _mm256_load_si256(reinterpret_cast<const __m256i*>(p1));
+            const u32     m0  = u32(_mm256_movemask_epi8(_mm256_cmpgt_epi8(v0, thr)));
+            const u32     m1  = u32(_mm256_movemask_epi8(_mm256_cmpgt_epi8(v1, thr)));
+            *outPolytope      = (u64(m1) << 32) | u64(m0);
+#elif defined(USE_SSE2)
+            const __m128i thr = _mm_setzero_si128();
+            const u32     m0  = u32(_mm_movemask_epi8(
+                                  _mm_cmpgt_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(p0)), thr)))
+                              | (u32(_mm_movemask_epi8(
+                                  _mm_cmpgt_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(p0 + 16)), thr)))
+                                 << 16);
+            const u32     m1  = u32(_mm_movemask_epi8(
+                                  _mm_cmpgt_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(p1)), thr)))
+                              | (u32(_mm_movemask_epi8(
+                                  _mm_cmpgt_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(p1 + 16)), thr)))
+                                 << 16);
+            *outPolytope      = (u64(m1) << 32) | u64(m0);
+#else
+            u32 m0 = 0, m1 = 0;
+            for (int i = 0; i < 32; ++i)
+            {
+                if (p0[i] > 0)
+                    m0 |= (1u << i);
+                if (p1[i] > 0)
+                    m1 |= (1u << i);
+            }
+            *outPolytope = (u64(m1) << 32) | u64(m0);
+#endif
+        }
 
         static_assert(FC_0_OUTPUTS >= 2);
         i32 fwdOut = buffer.fc_2_out[0];

@@ -32,6 +32,7 @@
 #include <cstring>
 
 #include "history.h"
+#include "online_polytope.h"
 #include "misc.h"
 #include "nnue/nnue_accumulator.h"
 #include "numa.h"
@@ -131,6 +132,9 @@ struct Stack {
     int                         cutoffCnt;
     int                         reduction;
     int                         priorNMPFailHigh;
+    u16                         polyH0;
+    u16                         polyH1;
+    bool                        hasPoly;
 };
 
 
@@ -335,7 +339,8 @@ class Worker {
     CapturePieceToHistory           captureHistory;
     CorrectionHistory<Continuation> continuationCorrectionHistory;
 
-    TTMoveHistory    ttMoveHistory;
+    TTMoveHistory      ttMoveHistory;
+    OnlineNnuePolytope onlinePolytope;
     SharedHistories& sharedHistory;
     ContinuationHistory (&continuationHistory)[2][2];
 
@@ -368,7 +373,7 @@ class Worker {
 
     TimePoint elapsed() const;
 
-    Value evaluate(const Position&);
+    Value evaluate(const Position&, u64* outPolytope = nullptr);
 
     LimitsType limits;
 
