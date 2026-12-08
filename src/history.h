@@ -44,6 +44,15 @@ constexpr int LOW_PLY_HISTORY_SIZE     = 5;
 static_assert((PAWN_HISTORY_BASE_SIZE & (PAWN_HISTORY_BASE_SIZE - 1)) == 0,
               "PAWN_HISTORY_BASE_SIZE has to be a power of 2");
 
+// Index into ButterflyHistory. Bits 12-13 of a move are only used by promotions,
+// so for other moves they store whether the origin and destination squares are
+// attacked, splitting the main history by threat context at no memory cost.
+inline int main_history_index(Move m, Bitboard threats) {
+    return m.type_of() == PROMOTION
+           ? m.raw()
+           : m.raw() | bool(threats & m.from_sq()) << 12 | bool(threats & m.to_sq()) << 13;
+}
+
 static_assert((CORRHIST_BASE_SIZE & (CORRHIST_BASE_SIZE - 1)) == 0,
               "CORRHIST_BASE_SIZE has to be a power of 2");
 
