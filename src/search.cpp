@@ -92,13 +92,16 @@ const std::array<int, MAX_MOVES> reductions = [] {
 // (*Scaler) All tuned parameters at time controls shorter than
 // optimized for require verifications at longer time controls.
 
-int correction_value(const Worker& w, const Position& pos, const Stack* const ss) {
+std::pair<int, int> correction_and_volatility(const Worker& w, const Position& pos, const Stack* const ss) {
     const auto  m      = (ss - 1)->currentMove;
     const auto& shared = w.sharedHistory;
-    const int   pcv    = shared.pawn_correction_entry(pos).pawn[bool(pos.pieces(QUEEN))];
+    const auto& pe     = shared.pawn_correction_entry(pos);
+    const auto& wnpe   = shared.nonpawn_correction_entry<WHITE>(pos);
+    const auto& bnpe   = shared.nonpawn_correction_entry<BLACK>(pos);
+    const int   pcv    = pe.pawn[bool(pos.pieces(QUEEN))];
     const int   micv   = shared.minor_piece_correction_entry(pos).minor;
-    const int   wnpcv  = shared.nonpawn_correction_entry<WHITE>(pos).nonPawnWhite;
-    const int   bnpcv  = shared.nonpawn_correction_entry<BLACK>(pos).nonPawnBlack;
+    const int   wnpcv  = wnpe.nonPawnWhite;
+    const int   bnpcv  = bnpe.nonPawnBlack;
     const int   cntcv =
       m.is_ok()
           ? 8335 * (*(ss - 2)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
@@ -106,7 +109,25 @@ int correction_value(const Worker& w, const Position& pos, const Stack* const ss
             + 6237 * (*(ss - 6)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
           : 76511;
 
-    return 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
+    const int cv  = 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
+    const int vol = 2 * (pe.pawnVol + wnpe.nonPawnVol + bnpe.nonPawnVol) / 3;
+    return {cv, vol};
+}
+
+void update_volatility_history(const Position& pos,
+                               Search::Worker& workerThread,
+                               const int       targetScaled,
+                               const int       weight) {
+    auto& shared = workerThread.sharedHistory;
+    auto  ema    = [targetScaled, weight](auto& entry) {
+        const int v     = entry;
+        const int delta = (targetScaled - v) * weight / 512;
+        if (delta)
+            entry = u8(v + delta);
+    };
+    ema(shared.pawn_correction_entry(pos).pawnVol);
+    ema(shared.nonpawn_correction_entry<WHITE>(pos).nonPawnVol);
+    ema(shared.nonpawn_correction_entry<BLACK>(pos).nonPawnVol);
 }
 
 // Add correctionHistory value to raw staticEval and guarantee evaluation
@@ -828,7 +849,8 @@ Value Search::Worker::search(
     (ss + 2)->cutoffCnt        = 0;
     (ss + 1)->priorNMPFailHigh = 0;
 
-    const auto correctionValue = correction_value(*this, pos, ss);
+    const auto [correctionValue, evalVolatility] = correction_and_volatility(*this, pos, ss);
+    const int volDelta = std::clamp(evalVolatility - 100, -70, 180);
 
     // Step 4. Transposition table lookup
     excludedMove                   = ss->excludedMove;
@@ -1026,7 +1048,7 @@ Value Search::Worker::search(
 
         Value futilityMargin = futilityMult * depth
                              - (2790 * improving + 316 * opponentWorsening) * futilityMult / 1024
-                             + std::abs(correctionValue) / 187260;
+                             + std::abs(correctionValue) / 187260 + volDelta * (4 + depth) / 16;
 
         if (eval - futilityMargin >= beta)
             return (702 * beta + 322 * eval) / 1024;
@@ -1248,7 +1270,7 @@ moves_loop:  // When in check, search starts here
                 lmrDepth += history / lmr_divisor(depth);
 
                 Value futilityValue =
-                  ss->staticEval + 112 * lmrDepth + 86 * (ss->staticEval > alpha) + 152;
+                  ss->staticEval + 112 * lmrDepth + 86 * (ss->staticEval > alpha) + 152 + volDelta * 3 / 4;
 
                 // Futility pruning: parent node
                 // (*Scaler): Generally, more frequent futility pruning scales well
@@ -1293,7 +1315,7 @@ moves_loop:  // When in check, search starts here
 
             if (value < singularBeta)
             {
-                int corrValAdj   = std::abs(correctionValue) / 201447;
+                int corrValAdj   = std::abs(correctionValue) / 201447 + volDelta / 5;
                 int doubleMargin = -2 + 191 * PvNode - 161 * !ttCapture - corrValAdj
                                  - 383 * ttMoveHistory / 32768 - (ss->ply > rootDepth) * 37;
                 int tripleMargin = 70 + 267 * PvNode - 198 * !ttCapture + 79 * ss->ttPv - corrValAdj
@@ -1360,7 +1382,7 @@ moves_loop:  // When in check, search starts here
             r += 696;
 
             r -= moveCount * 70;
-            r -= std::abs(correctionValue) / 25622;
+            r -= std::abs(correctionValue) / 25622 + volDelta * 6;
 
             // Increase reduction for cut nodes
             if (cutNode)
@@ -1685,6 +1707,16 @@ moves_loop:  // When in check, search starts here
         update_correction_history(pos, ss, *this, 1057 * bonus / 1024);
     }
 
+    if (!ss->inCheck && !excludedMove && is_valid(unadjustedStaticEval) && !is_decisive(bestValue)
+        && !is_decisive(ss->staticEval))
+    {
+        const bool exactPv     = PvNode && bestMove && bestValue < beta;
+        const bool contradicts = exactPv || ((bestValue > ss->staticEval) == bool(bestMove));
+        const int  target      = contradicts ? std::min(std::abs(int(bestValue - ss->staticEval)), 510) : 0;
+        const int  weight      = 96 >> (!contradicts);
+        update_volatility_history(pos, *this, target / 2, weight);
+    }
+
     // The search is now complete
     assert(-VALUE_INFINITE < bestValue && bestValue < VALUE_INFINITE);
     return bestValue;
@@ -1763,7 +1795,8 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         bestValue = futilityBase = -VALUE_INFINITE;
     else
     {
-        const auto correctionValue = correction_value(*this, pos, ss);
+        const auto [correctionValue, qsVol] = correction_and_volatility(*this, pos, ss);
+        const int qsVolDelta = std::clamp(qsVol - 100, -70, 180);
 
         if (ss->ttHit)
         {
@@ -1803,7 +1836,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         if (bestValue > alpha)
             alpha = bestValue;
 
-        futilityBase = ss->staticEval + 316;
+        futilityBase = ss->staticEval + 316 + qsVolDelta / 2;
     }
 
     const PieceToHistory* contHist[] = {(ss - 1)->continuationHistory};
