@@ -96,11 +96,10 @@ std::pair<int, int> correction_and_volatility(const Worker& w, const Position& p
     const auto  m      = (ss - 1)->currentMove;
     const auto& shared = w.sharedHistory;
     const auto& pe     = shared.pawn_correction_entry(pos);
-    const auto& me     = shared.minor_piece_correction_entry(pos);
     const auto& wnpe   = shared.nonpawn_correction_entry<WHITE>(pos);
     const auto& bnpe   = shared.nonpawn_correction_entry<BLACK>(pos);
     const int   pcv    = pe.pawn[bool(pos.pieces(QUEEN))];
-    const int   micv   = me.minor;
+    const int   micv   = shared.minor_piece_correction_entry(pos).minor;
     const int   wnpcv  = wnpe.nonPawnWhite;
     const int   bnpcv  = bnpe.nonPawnBlack;
     const int   cntcv =
@@ -111,9 +110,7 @@ std::pair<int, int> correction_and_volatility(const Worker& w, const Position& p
           : 76511;
 
     const int cv  = 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
-    const int vol = int((3u * unsigned(int(pe.pawnVol)) + 2u * unsigned(int(me.minorVol))
-                         + 2u * unsigned(int(wnpe.nonPawnVol)) + 2u * unsigned(int(bnpe.nonPawnVol)))
-                        / (9u * 16u));
+    const int vol = 2 * (pe.pawnVol + wnpe.nonPawnVol + bnpe.nonPawnVol) / 3;
     return {cv, vol};
 }
 
@@ -126,10 +123,9 @@ void update_volatility_history(const Position& pos,
         const int v     = entry;
         const int delta = (targetScaled - v) * weight / 512;
         if (delta)
-            entry = i16(v + delta);
+            entry = u8(v + delta);
     };
     ema(shared.pawn_correction_entry(pos).pawnVol);
-    ema(shared.minor_piece_correction_entry(pos).minorVol);
     ema(shared.nonpawn_correction_entry<WHITE>(pos).nonPawnVol);
     ema(shared.nonpawn_correction_entry<BLACK>(pos).nonPawnVol);
 }
@@ -1716,9 +1712,9 @@ moves_loop:  // When in check, search starts here
     {
         const bool exactPv     = PvNode && bestMove && bestValue < beta;
         const bool contradicts = exactPv || ((bestValue > ss->staticEval) == bool(bestMove));
-        const int  target      = contradicts ? std::min(std::abs(int(bestValue - ss->staticEval)), 512) : 0;
-        const int  weight      = std::min(12 + depth * 8, 96) >> (!contradicts);
-        update_volatility_history(pos, *this, target * 16, weight);
+        const int  target      = contradicts ? std::min(std::abs(int(bestValue - ss->staticEval)), 510) : 0;
+        const int  weight      = 96 >> (!contradicts);
+        update_volatility_history(pos, *this, target / 2, weight);
     }
 
     // The search is now complete
