@@ -47,6 +47,7 @@
 #include "thread.h"
 #include "timeman.h"
 #include "tt.h"
+#include "tune.h"
 #include "types.h"
 #include "uci.h"
 #include "ucioption.h"
@@ -92,6 +93,21 @@ const std::array<int, MAX_MOVES> reductions = [] {
 
 // (*Scaler) All tuned parameters at time controls shorter than
 // optimized for require verifications at longer time controls.
+
+int volCentre    = 108;
+int rfpDownMult  = 256;
+int rfpDownOff   = 31;
+int rfpUpMult    = 64;
+int rfpVolDepth  = 640;
+int lmrUpMult    = 64;
+int lmrUpOff     = 70;
+int seVolMult    = 205;
+int qsVolMult    = 2048;
+int razorVolMult = 3072;
+
+TUNE(rfpDownMult, rfpDownOff, rfpUpMult, rfpVolDepth, lmrUpMult, lmrUpOff, seVolMult, qsVolMult,
+     razorVolMult);
+TUNE(SetRange(54, 162), volCentre);
 
 std::tuple<int, int, int>
 correction_and_volatility(const Worker& w, const Position& pos, const Stack* const ss) {
@@ -893,7 +909,7 @@ Value Search::Worker::search(
     (ss + 1)->priorNMPFailHigh = 0;
 
     const auto [correctionValue, volUp, volDown] = correction_and_volatility(*this, pos, ss);
-    const int volDelta = std::clamp(volUp + volDown - 108, -70, 180);
+    const int volDelta = std::clamp(volUp + volDown - volCentre, -70, 180);
 
     // Step 4. Transposition table lookup
     excludedMove                   = ss->excludedMove;
@@ -1078,7 +1094,7 @@ Value Search::Worker::search(
 
     // Step 8. Razoring
     // If eval is really low, skip search entirely and return the qsearch value
-    if (allNode && eval < alpha - 339 * depth - 3 * volDelta && !seekMate)
+    if (allNode && eval < alpha - 339 * depth - razorVolMult * volDelta / 1024 && !seekMate)
         return qsearch<NonPV>(pos, ss, alpha, beta);
 
     // Step 9. Futility pruning: child node
@@ -1091,8 +1107,9 @@ Value Search::Worker::search(
 
         Value futilityMargin = futilityMult * depth
                              - (2790 * improving + 316 * opponentWorsening) * futilityMult / 1024
-                             + std::abs(correctionValue) / 187260 + 4 * (volDown - 31) + 10 * depth
-                             - std::clamp(volUp - 75, -75, 180);
+                             + std::abs(correctionValue) / 187260
+                             + rfpDownMult * (volDown - rfpDownOff) / 64 + rfpVolDepth * depth / 64
+                             - rfpUpMult * std::clamp(volUp - 75, -75, 180) / 64;
 
         if (eval - futilityMargin >= beta)
             return (702 * beta + 322 * eval) / 1024;
@@ -1358,7 +1375,7 @@ moves_loop:  // When in check, search starts here
 
             if (value < singularBeta)
             {
-                int corrValAdj   = std::abs(correctionValue) / 201447 + volDelta / 5;
+                int corrValAdj   = std::abs(correctionValue) / 201447 + volDelta * seVolMult / 1024;
                 int doubleMargin = -2 + 191 * PvNode - 161 * !ttCapture - corrValAdj
                                  - 383 * ttMoveHistory / 32768 - (ss->ply > rootDepth) * 37;
                 int tripleMargin = 70 + 267 * PvNode - 198 * !ttCapture + 79 * ss->ttPv - corrValAdj
@@ -1425,7 +1442,8 @@ moves_loop:  // When in check, search starts here
             r += 696;
 
             r -= moveCount * 70;
-            r -= std::abs(correctionValue) / 25622 + std::clamp(volUp - 70, -70, 130) * 16;
+            r -= std::abs(correctionValue) / 25622
+                 + std::clamp(volUp - lmrUpOff, -lmrUpOff, 130) * lmrUpMult / 4;
 
             // Increase reduction for cut nodes
             if (cutNode)
@@ -1835,7 +1853,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     else
     {
         const auto [correctionValue, qsVolUp, qsVolDown] = correction_and_volatility(*this, pos, ss);
-        const int qsVolDelta = std::clamp(qsVolUp + qsVolDown - 108, -70, 180);
+        const int qsVolDelta = std::clamp(qsVolUp + qsVolDown - volCentre, -70, 180);
 
         if (ss->ttHit)
         {
@@ -1875,7 +1893,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         if (bestValue > alpha)
             alpha = bestValue;
 
-        futilityBase = ss->staticEval + 316 + 2 * qsVolDelta;
+        futilityBase = ss->staticEval + 316 + qsVolDelta * qsVolMult / 1024;
     }
 
     const PieceToHistory* contHist[] = {(ss - 1)->continuationHistory};
