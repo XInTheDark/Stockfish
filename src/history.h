@@ -168,8 +168,10 @@ struct CorrectionBundle {
     StatsEntry<T, D, true> minor;
     StatsEntry<T, D, true> nonPawnWhite;
     StatsEntry<T, D, true> nonPawnBlack;
-    RelaxedAtomic<u8> pawnVol;
-    RelaxedAtomic<u8> nonPawnVol;
+    RelaxedAtomic<u8> pawnVolUp;
+    RelaxedAtomic<u8> pawnVolDown;
+    RelaxedAtomic<u8> nonPawnVolUp;
+    RelaxedAtomic<u8> nonPawnVolDown;
 
     void fill(T val) {
         pawn[0]      = val;
@@ -177,12 +179,14 @@ struct CorrectionBundle {
         minor        = val;
         nonPawnWhite = val;
         nonPawnBlack = val;
-        pawnVol      = 50;
-        nonPawnVol   = 50;
+        pawnVolUp      = 45;
+        pawnVolDown    = 10;
+        nonPawnVolUp   = 45;
+        nonPawnVolDown = 10;
     }
 };
-static_assert(sizeof(CorrectionBundle<i16, CORRECTION_HISTORY_LIMIT>) == 12,
-              "CorrectionBundle should be 12 bytes");
+static_assert(sizeof(CorrectionBundle<i16, CORRECTION_HISTORY_LIMIT>) == 14,
+              "CorrectionBundle should be 14 bytes");
 
 namespace Detail {
 

@@ -31,6 +31,7 @@
 #include <memory>
 #include <ratio>
 #include <string>
+#include <tuple>
 #include <utility>
 
 #include "bitboard.h"
@@ -92,7 +93,8 @@ const std::array<int, MAX_MOVES> reductions = [] {
 // (*Scaler) All tuned parameters at time controls shorter than
 // optimized for require verifications at longer time controls.
 
-std::pair<int, int> correction_and_volatility(const Worker& w, const Position& pos, const Stack* const ss) {
+std::tuple<int, int, int>
+correction_and_volatility(const Worker& w, const Position& pos, const Stack* const ss) {
     const auto  m      = (ss - 1)->currentMove;
     const auto& shared = w.sharedHistory;
     const auto& pe     = shared.pawn_correction_entry(pos);
@@ -109,25 +111,37 @@ std::pair<int, int> correction_and_volatility(const Worker& w, const Position& p
             + 6237 * (*(ss - 6)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
           : 76511;
 
-    const int cv  = 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
-    const int vol = 2 * (pe.pawnVol + wnpe.nonPawnVol + bnpe.nonPawnVol) / 3;
-    return {cv, vol};
+    const int cv   = 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
+    const int up   = 2 * (pe.pawnVolUp + wnpe.nonPawnVolUp + bnpe.nonPawnVolUp) / 3;
+    const int down = 2 * (pe.pawnVolDown + wnpe.nonPawnVolDown + bnpe.nonPawnVolDown) / 3;
+    return {cv, up, down};
 }
 
 void update_volatility_history(const Position& pos,
                                Search::Worker& workerThread,
-                               const int       targetScaled,
-                               const int       weight) {
+                               const int       upTarget,
+                               const int       upWeight,
+                               const int       downTarget,
+                               const int       downWeight) {
     auto& shared = workerThread.sharedHistory;
-    auto  ema    = [targetScaled, weight](auto& entry) {
+    auto& pe     = shared.pawn_correction_entry(pos);
+    auto& wnpe   = shared.nonpawn_correction_entry<WHITE>(pos);
+    auto& bnpe   = shared.nonpawn_correction_entry<BLACK>(pos);
+
+    // Rounded EMA step, so that small values can still decay towards zero
+    auto ema = [](auto& entry, const int target, const int weight) {
         const int v     = entry;
-        const int delta = (targetScaled - v) * weight / 512;
+        const int d     = (target - v) * weight;
+        const int delta = (d + (d > 0 ? 256 : -256)) / 512;
         if (delta)
             entry = u8(v + delta);
     };
-    ema(shared.pawn_correction_entry(pos).pawnVol);
-    ema(shared.nonpawn_correction_entry<WHITE>(pos).nonPawnVol);
-    ema(shared.nonpawn_correction_entry<BLACK>(pos).nonPawnVol);
+    ema(pe.pawnVolUp, upTarget, upWeight);
+    ema(pe.pawnVolDown, downTarget, downWeight);
+    ema(wnpe.nonPawnVolUp, upTarget, upWeight);
+    ema(wnpe.nonPawnVolDown, downTarget, downWeight);
+    ema(bnpe.nonPawnVolUp, upTarget, upWeight);
+    ema(bnpe.nonPawnVolDown, downTarget, downWeight);
 }
 
 // Add correctionHistory value to raw staticEval and guarantee evaluation
@@ -878,8 +892,8 @@ Value Search::Worker::search(
     (ss + 2)->cutoffCnt        = 0;
     (ss + 1)->priorNMPFailHigh = 0;
 
-    const auto [correctionValue, evalVolatility] = correction_and_volatility(*this, pos, ss);
-    const int volDelta = std::clamp(evalVolatility - 100, -70, 180);
+    const auto [correctionValue, volUp, volDown] = correction_and_volatility(*this, pos, ss);
+    const int volDelta = std::clamp(volUp + volDown - 108, -70, 180);
 
     // Step 4. Transposition table lookup
     excludedMove                   = ss->excludedMove;
@@ -1077,7 +1091,8 @@ Value Search::Worker::search(
 
         Value futilityMargin = futilityMult * depth
                              - (2790 * improving + 316 * opponentWorsening) * futilityMult / 1024
-                             + std::abs(correctionValue) / 187260;
+                             + std::abs(correctionValue) / 187260 + 4 * (volDown - 31) + 10 * depth
+                             - std::clamp(volUp - 75, -75, 180);
 
         if (eval - futilityMargin >= beta)
             return (702 * beta + 322 * eval) / 1024;
@@ -1410,7 +1425,7 @@ moves_loop:  // When in check, search starts here
             r += 696;
 
             r -= moveCount * 70;
-            r -= std::abs(correctionValue) / 25622 + volDelta * 6;
+            r -= std::abs(correctionValue) / 25622 + std::clamp(volUp - 70, -70, 130) * 16;
 
             // Increase reduction for cut nodes
             if (cutNode)
@@ -1730,11 +1745,15 @@ moves_loop:  // When in check, search starts here
     if (!ss->inCheck && !excludedMove && is_valid(unadjustedStaticEval) && !is_decisive(bestValue)
         && !is_decisive(ss->staticEval))
     {
-        const bool exactPv     = PvNode && bestMove && bestValue < beta;
-        const bool contradicts = exactPv || ((bestValue > ss->staticEval) == bool(bestMove));
-        const int  target      = contradicts ? std::min(std::abs(int(bestValue - ss->staticEval)), 510) : 0;
-        const int  weight      = 96 >> (!contradicts);
-        update_volatility_history(pos, *this, target / 2, weight);
+        // Track search-minus-eval errors separately by direction. A fail high above
+        // the static eval updates the upward side, a fail low below it the downward
+        // side, and an exact PV score updates both. Uninformative bounds decay both.
+        const int  diff    = std::clamp(int(bestValue - ss->staticEval), -510, 510);
+        const bool exactPv = PvNode && bestMove && bestValue < beta;
+        const bool upHit   = exactPv || (bestMove && diff > 0);
+        const bool downHit = exactPv || (!bestMove && diff <= 0);
+        update_volatility_history(pos, *this, upHit ? std::max(diff, 0) / 2 : 0, 96 >> !upHit,
+                                  downHit ? std::max(-diff, 0) / 2 : 0, 96 >> !downHit);
     }
 
     // The search is now complete
@@ -1815,8 +1834,8 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         bestValue = futilityBase = -VALUE_INFINITE;
     else
     {
-        const auto [correctionValue, qsVol] = correction_and_volatility(*this, pos, ss);
-        const int qsVolDelta = std::clamp(qsVol - 100, -70, 180);
+        const auto [correctionValue, qsVolUp, qsVolDown] = correction_and_volatility(*this, pos, ss);
+        const int qsVolDelta = std::clamp(qsVolUp + qsVolDown - 108, -70, 180);
 
         if (ss->ttHit)
         {
