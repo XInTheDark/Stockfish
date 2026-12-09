@@ -46,6 +46,7 @@
 #include "thread.h"
 #include "timeman.h"
 #include "tt.h"
+#include "tune.h"
 #include "types.h"
 #include "uci.h"
 #include "ucioption.h"
@@ -92,6 +93,32 @@ const std::array<int, MAX_MOVES> reductions = [] {
 // (*Scaler) All tuned parameters at time controls shorter than
 // optimized for require verifications at longer time controls.
 
+int volPawnMix  = 1024;
+int volRateHit  = 96;
+int volRateMiss = 48;
+int volCentre   = 100;
+int volClampLo  = 70;
+int volClampHi  = 180;
+int rfpVolBase  = 256;
+int rfpVolDepth = 64;
+int fpVolMult   = 768;
+int seVolMult   = 205;
+int lmrVolMult  = 384;
+int qsVolMult   = 512;
+int fb          = 316;
+int corrRfpDiv  = 187260;
+int corrSeDiv   = 201447;
+int corrLmrDiv  = 25622;
+
+TUNE(volPawnMix, volClampLo, volClampHi, rfpVolBase, rfpVolDepth, fpVolMult, seVolMult,
+     lmrVolMult, qsVolMult, fb);
+TUNE(SetRange(16, 192), volRateHit);
+TUNE(SetRange(8, 128), volRateMiss);
+TUNE(SetRange(50, 150), volCentre);
+TUNE(SetRange(93630, 374520), corrRfpDiv);
+TUNE(SetRange(100724, 402894), corrSeDiv);
+TUNE(SetRange(12811, 51244), corrLmrDiv);
+
 std::pair<int, int> correction_and_volatility(const Worker& w, const Position& pos, const Stack* const ss) {
     const auto  m      = (ss - 1)->currentMove;
     const auto& shared = w.sharedHistory;
@@ -110,7 +137,9 @@ std::pair<int, int> correction_and_volatility(const Worker& w, const Position& p
           : 76511;
 
     const int cv  = 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
-    const int vol = 2 * (pe.pawnVol + wnpe.nonPawnVol + bnpe.nonPawnVol) / 3;
+    const int vol = (volPawnMix * 2 * pe.pawnVol
+                     + (3072 - volPawnMix) * (wnpe.nonPawnVol + bnpe.nonPawnVol))
+                  / 3072;
     return {cv, vol};
 }
 
@@ -850,7 +879,7 @@ Value Search::Worker::search(
     (ss + 1)->priorNMPFailHigh = 0;
 
     const auto [correctionValue, evalVolatility] = correction_and_volatility(*this, pos, ss);
-    const int volDelta = std::clamp(evalVolatility - 100, -70, 180);
+    const int volDelta = std::clamp(evalVolatility - volCentre, -volClampLo, volClampHi);
 
     // Step 4. Transposition table lookup
     excludedMove                   = ss->excludedMove;
@@ -1048,7 +1077,8 @@ Value Search::Worker::search(
 
         Value futilityMargin = futilityMult * depth
                              - (2790 * improving + 316 * opponentWorsening) * futilityMult / 1024
-                             + std::abs(correctionValue) / 187260 + volDelta * (4 + depth) / 16;
+                             + std::abs(correctionValue) / corrRfpDiv
+                             + volDelta * (rfpVolBase + rfpVolDepth * depth) / 1024;
 
         if (eval - futilityMargin >= beta)
             return (702 * beta + 322 * eval) / 1024;
@@ -1270,7 +1300,8 @@ moves_loop:  // When in check, search starts here
                 lmrDepth += history / lmr_divisor(depth);
 
                 Value futilityValue =
-                  ss->staticEval + 112 * lmrDepth + 86 * (ss->staticEval > alpha) + 152 + volDelta * 3 / 4;
+                  ss->staticEval + 112 * lmrDepth + 86 * (ss->staticEval > alpha) + 152
+                  + volDelta * fpVolMult / 1024;
 
                 // Futility pruning: parent node
                 // (*Scaler): Generally, more frequent futility pruning scales well
@@ -1315,7 +1346,7 @@ moves_loop:  // When in check, search starts here
 
             if (value < singularBeta)
             {
-                int corrValAdj   = std::abs(correctionValue) / 201447 + volDelta / 5;
+                int corrValAdj   = std::abs(correctionValue) / corrSeDiv + volDelta * seVolMult / 1024;
                 int doubleMargin = -2 + 191 * PvNode - 161 * !ttCapture - corrValAdj
                                  - 383 * ttMoveHistory / 32768 - (ss->ply > rootDepth) * 37;
                 int tripleMargin = 70 + 267 * PvNode - 198 * !ttCapture + 79 * ss->ttPv - corrValAdj
@@ -1382,7 +1413,7 @@ moves_loop:  // When in check, search starts here
             r += 696;
 
             r -= moveCount * 70;
-            r -= std::abs(correctionValue) / 25622 + volDelta * 6;
+            r -= std::abs(correctionValue) / corrLmrDiv + volDelta * lmrVolMult / 64;
 
             // Increase reduction for cut nodes
             if (cutNode)
@@ -1713,7 +1744,7 @@ moves_loop:  // When in check, search starts here
         const bool exactPv     = PvNode && bestMove && bestValue < beta;
         const bool contradicts = exactPv || ((bestValue > ss->staticEval) == bool(bestMove));
         const int  target      = contradicts ? std::min(std::abs(int(bestValue - ss->staticEval)), 510) : 0;
-        const int  weight      = 96 >> (!contradicts);
+        const int  weight      = contradicts ? volRateHit : volRateMiss;
         update_volatility_history(pos, *this, target / 2, weight);
     }
 
@@ -1796,7 +1827,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     else
     {
         const auto [correctionValue, qsVol] = correction_and_volatility(*this, pos, ss);
-        const int qsVolDelta = std::clamp(qsVol - 100, -70, 180);
+        const int qsVolDelta = std::clamp(qsVol - volCentre, -volClampLo, volClampHi);
 
         if (ss->ttHit)
         {
@@ -1836,7 +1867,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         if (bestValue > alpha)
             alpha = bestValue;
 
-        futilityBase = ss->staticEval + 316 + qsVolDelta / 2;
+        futilityBase = ss->staticEval + fb + qsVolDelta * qsVolMult / 1024;
     }
 
     const PieceToHistory* contHist[] = {(ss - 1)->continuationHistory};
