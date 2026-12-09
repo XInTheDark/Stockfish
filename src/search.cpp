@@ -105,13 +105,12 @@ int fpVolMult   = 768;
 int seVolMult   = 205;
 int lmrVolMult  = 384;
 int qsVolMult   = 512;
-int fb          = 316;
 int corrRfpDiv  = 187260;
 int corrSeDiv   = 201447;
 int corrLmrDiv  = 25622;
 
 TUNE(volPawnMix, volClampLo, volClampHi, rfpVolBase, rfpVolDepth, fpVolMult, seVolMult,
-     lmrVolMult, qsVolMult, fb);
+     lmrVolMult, qsVolMult);
 TUNE(SetRange(16, 192), volRateHit);
 TUNE(SetRange(8, 128), volRateMiss);
 TUNE(SetRange(50, 150), volCentre);
@@ -1867,7 +1866,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         if (bestValue > alpha)
             alpha = bestValue;
 
-        futilityBase = ss->staticEval + fb + qsVolDelta * qsVolMult / 1024;
+        futilityBase = ss->staticEval + 316 + qsVolDelta * qsVolMult / 1024;
     }
 
     const PieceToHistory* contHist[] = {(ss - 1)->continuationHistory};
