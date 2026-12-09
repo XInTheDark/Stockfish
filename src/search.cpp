@@ -104,10 +104,16 @@ int lmrUpOff     = 70;
 int seVolMult    = 205;
 int qsVolMult    = 2048;
 int razorVolMult = 3072;
+int corrRfpDiv   = 187260;
+int corrSeDiv    = 201447;
+int corrLmrDiv   = 25622;
 
 TUNE(rfpDownMult, rfpDownOff, rfpUpMult, rfpVolDepth, lmrUpMult, lmrUpOff, seVolMult, qsVolMult,
      razorVolMult);
 TUNE(SetRange(54, 162), volCentre);
+TUNE(SetRange(93630, 374520), corrRfpDiv);
+TUNE(SetRange(100724, 402894), corrSeDiv);
+TUNE(SetRange(12811, 51244), corrLmrDiv);
 
 std::tuple<int, int, int>
 correction_and_volatility(const Worker& w, const Position& pos, const Stack* const ss) {
@@ -1107,7 +1113,7 @@ Value Search::Worker::search(
 
         Value futilityMargin = futilityMult * depth
                              - (2790 * improving + 316 * opponentWorsening) * futilityMult / 1024
-                             + std::abs(correctionValue) / 187260
+                             + std::abs(correctionValue) / corrRfpDiv
                              + rfpDownMult * (volDown - rfpDownOff) / 64 + rfpVolDepth * depth / 64
                              - rfpUpMult * std::clamp(volUp - 75, -75, 180) / 64;
 
@@ -1375,7 +1381,7 @@ moves_loop:  // When in check, search starts here
 
             if (value < singularBeta)
             {
-                int corrValAdj   = std::abs(correctionValue) / 201447 + volDelta * seVolMult / 1024;
+                int corrValAdj   = std::abs(correctionValue) / corrSeDiv + volDelta * seVolMult / 1024;
                 int doubleMargin = -2 + 191 * PvNode - 161 * !ttCapture - corrValAdj
                                  - 383 * ttMoveHistory / 32768 - (ss->ply > rootDepth) * 37;
                 int tripleMargin = 70 + 267 * PvNode - 198 * !ttCapture + 79 * ss->ttPv - corrValAdj
@@ -1442,7 +1448,7 @@ moves_loop:  // When in check, search starts here
             r += 696;
 
             r -= moveCount * 70;
-            r -= std::abs(correctionValue) / 25622
+            r -= std::abs(correctionValue) / corrLmrDiv
                  + std::clamp(volUp - lmrUpOff, -lmrUpOff, 130) * lmrUpMult / 4;
 
             // Increase reduction for cut nodes
