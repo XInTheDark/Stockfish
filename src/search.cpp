@@ -1699,9 +1699,15 @@ moves_loop:  // When in check, search starts here
     if (!ss->inCheck && !(bestMove && pos.capture(bestMove))
         && (bestValue > ss->staticEval) == bool(bestMove))
     {
-        auto bonus =
-          std::clamp(int(bestValue - ss->staticEval) * depth * (bestMove ? 12 : 19) / 128,
-                     -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
+        const int error = int(bestValue - ss->staticEval);
+
+        // A fail high or fail low only bounds the score, so how far bestValue landed
+        // from the static eval says less than which side it landed on. In deeper
+        // searches, halve the proportional step and add a fixed one in that direction.
+        const int step = depth < 6 ? 2 * error : error + 128 * ((error > 0) - (error < 0));
+
+        auto bonus = std::clamp(step * depth * (bestMove ? 12 : 19) / 256,
+                                -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
         update_correction_history(pos, ss, *this, 1057 * bonus / 1024);
     }
 
