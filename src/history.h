@@ -162,8 +162,6 @@ enum CorrHistType {
     Continuation,  // Combined history of move pairs
 };
 
-// Aligned to 16 bytes so that no entry straddles two cache lines: the prefetch
-// of an entry then covers all of its fields.
 template<typename T, int D>
 struct alignas(16) CorrectionBundle {
     StatsEntry<T, D, true> pawn[2];  // Indexed by queen exists

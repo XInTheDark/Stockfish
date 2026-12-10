@@ -117,12 +117,6 @@ correction_and_volatility(const Worker& w, const Position& pos, const Stack* con
     return {cv, up, down};
 }
 
-// One step of a volatility average. A hit moves the value v by 96/512 of its
-// distance to the target, a miss moves it by 48/512 towards zero, and the step is
-// rounded to nearest with ties away from zero. In integers that is
-// (26 * v + 6 * target + 16 - (v > target)) / 32 for a hit and
-// (29 * v + 15) / 32 for a miss. It has no branches, because whether a value
-// changes is hard to predict.
 struct VolatilityStep {
     VolatilityStep(const bool hit, const int target) :
         mul(hit ? 26 : 29),
@@ -907,7 +901,7 @@ Value Search::Worker::search(
     (ss + 1)->priorNMPFailHigh = 0;
 
     const auto [correctionValue, volUp, volDown] = correction_and_volatility(*this, pos, ss);
-    const int volDelta = std::clamp(volUp + volDown - 108, -70, 180);
+    const int volDelta = std::clamp(volUp + volDown - 112, -70, 180);
 
     // Step 4. Transposition table lookup
     excludedMove                   = ss->excludedMove;
@@ -1759,9 +1753,6 @@ moves_loop:  // When in check, search starts here
     if (!ss->inCheck && !excludedMove && is_valid(unadjustedStaticEval) && !is_decisive(bestValue)
         && !is_decisive(ss->staticEval))
     {
-        // Track search-minus-eval errors separately by direction. A fail high above
-        // the static eval updates the upward side, a fail low below it the downward
-        // side, and an exact PV score updates both. Uninformative bounds decay both.
         const int  diff    = std::clamp(int(bestValue - ss->staticEval), -510, 510);
         const bool exactPv = PvNode && bestMove && bestValue < beta;
         const bool upHit   = exactPv || (bestMove && diff > 0);
@@ -1848,7 +1839,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     else
     {
         const auto [correctionValue, qsVolUp, qsVolDown] = correction_and_volatility(*this, pos, ss);
-        const int qsVolDelta = std::clamp(qsVolUp + qsVolDown - 108, -70, 180);
+        const int qsVolDelta = std::clamp(qsVolUp + qsVolDown - 112, -70, 180);
 
         if (ss->ttHit)
         {
