@@ -162,12 +162,28 @@ enum CorrHistType {
     Continuation,  // Combined history of move pairs
 };
 
+// A "surprise" entry is a fast average of how far recent search results landed
+// from the static eval, in 1/SURPRISE_UNIT of an internal value unit, relative
+// to the usual miss over the whole tree. Unlike a correction history entry it
+// keeps the size of the error, adapts within a few samples and also learns from
+// nodes where a capture was best.
+constexpr int SURPRISE_UNIT  = 16;
+constexpr int SURPRISE_CLAMP = 510;   // largest error taken from one sample
+constexpr int SURPRISE_SPAN  = 1024;  // samples averaged for the usual miss
+
+inline int surprise_update(int entry, int deviation) {
+    return entry + (deviation * SURPRISE_UNIT - entry) * 3 / 16;
+}
+
 template<typename T, int D>
-struct CorrectionBundle {
+struct alignas(16) CorrectionBundle {
     StatsEntry<T, D, true> pawn[2];  // Indexed by queen exists
     StatsEntry<T, D, true> minor;
     StatsEntry<T, D, true> nonPawnWhite;
     StatsEntry<T, D, true> nonPawnBlack;
+    RelaxedAtomic<i16>     pawnSurprise;
+    RelaxedAtomic<i16>     minorSurprise;
+    RelaxedAtomic<i16>     nonPawnSurprise;
 
     void fill(T val) {
         pawn[0]      = val;
@@ -175,8 +191,13 @@ struct CorrectionBundle {
         minor        = val;
         nonPawnWhite = val;
         nonPawnBlack = val;
+
+        pawnSurprise    = 0;
+        minorSurprise   = 0;
+        nonPawnSurprise = 0;
     }
 };
+static_assert(sizeof(CorrectionBundle<i16, CORRECTION_HISTORY_LIMIT>) == 16);
 
 namespace Detail {
 
