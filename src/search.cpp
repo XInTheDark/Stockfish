@@ -1841,7 +1841,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         bestValue = futilityBase = -VALUE_INFINITE;
     else
     {
-        const int correctionValue = correction_value(*this, pos, ss).total();
+        const int correctionValue = correction_value(*this, pos, ss).history;
 
         if (ss->ttHit)
         {
