@@ -907,7 +907,7 @@ Value Search::Worker::search(
     (ss + 1)->priorNMPFailHigh = 0;
 
     const auto [correctionValue, volUp, volDown] = correction_and_volatility(*this, pos, ss);
-    const int volDelta = std::clamp(volUp + volDown - 108, -70, 180);
+    const int volDelta = std::clamp(volUp + volDown - 112, -70, 180);
 
     // Step 4. Transposition table lookup
     excludedMove                   = ss->excludedMove;
@@ -1848,7 +1848,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     else
     {
         const auto [correctionValue, qsVolUp, qsVolDown] = correction_and_volatility(*this, pos, ss);
-        const int qsVolDelta = std::clamp(qsVolUp + qsVolDown - 108, -70, 180);
+        const int qsVolDelta = std::clamp(qsVolUp + qsVolDown - 112, -70, 180);
 
         if (ss->ttHit)
         {
