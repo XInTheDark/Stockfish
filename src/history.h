@@ -162,12 +162,23 @@ enum CorrHistType {
     Continuation,  // Combined history of move pairs
 };
 
+constexpr int FAST_CORRECTION_UNIT  = 16;
+constexpr int FAST_CORRECTION_CLAMP = 510;
+constexpr int FAST_CORRECTION_SPAN  = 1024;
+
+inline int fast_correction_update(int entry, int deviation) {
+    return entry + (deviation * FAST_CORRECTION_UNIT - entry) * 3 / 16;
+}
+
 template<typename T, int D>
-struct CorrectionBundle {
+struct alignas(16) CorrectionBundle {
     StatsEntry<T, D, true> pawn[2];  // Indexed by queen exists
     StatsEntry<T, D, true> minor;
     StatsEntry<T, D, true> nonPawnWhite;
     StatsEntry<T, D, true> nonPawnBlack;
+    RelaxedAtomic<i16>     pawnFastCorrection;
+    RelaxedAtomic<i16>     minorFastCorrection;
+    RelaxedAtomic<i16>     nonPawnFastCorrection;
 
     void fill(T val) {
         pawn[0]      = val;
@@ -175,8 +186,13 @@ struct CorrectionBundle {
         minor        = val;
         nonPawnWhite = val;
         nonPawnBlack = val;
+
+        pawnFastCorrection    = 0;
+        minorFastCorrection   = 0;
+        nonPawnFastCorrection = 0;
     }
 };
+static_assert(sizeof(CorrectionBundle<i16, CORRECTION_HISTORY_LIMIT>) == 16);
 
 namespace Detail {
 

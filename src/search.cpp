@@ -92,21 +92,63 @@ const std::array<int, MAX_MOVES> reductions = [] {
 // (*Scaler) All tuned parameters at time controls shorter than
 // optimized for require verifications at longer time controls.
 
-int correction_value(const Worker& w, const Position& pos, const Stack* const ss) {
+struct Correction {
+    int history;
+    int fastCorrection;
+
+    int total() const { return history + fastCorrection; }
+};
+
+Correction correction_value(const Worker& w, const Position& pos, const Stack* const ss) {
     const auto  m      = (ss - 1)->currentMove;
     const auto& shared = w.sharedHistory;
-    const int   pcv    = shared.pawn_correction_entry(pos).pawn[bool(pos.pieces(QUEEN))];
-    const int   micv   = shared.minor_piece_correction_entry(pos).minor;
-    const int   wnpcv  = shared.nonpawn_correction_entry<WHITE>(pos).nonPawnWhite;
-    const int   bnpcv  = shared.nonpawn_correction_entry<BLACK>(pos).nonPawnBlack;
+    const auto& pe     = shared.pawn_correction_entry(pos);
+    const auto& mie    = shared.minor_piece_correction_entry(pos);
+    const auto& wnpe   = shared.nonpawn_correction_entry<WHITE>(pos);
+    const auto& bnpe   = shared.nonpawn_correction_entry<BLACK>(pos);
+    const int   pcv    = pe.pawn[bool(pos.pieces(QUEEN))];
+    const int   micv   = mie.minor;
+    const int   wnpcv  = wnpe.nonPawnWhite;
+    const int   bnpcv  = bnpe.nonPawnBlack;
     const int   cntcv =
       m.is_ok()
           ? 8335 * (*(ss - 2)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
             + 8337 * (*(ss - 4)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
             + 6237 * (*(ss - 6)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
           : 76511;
+    const int cntfcv =
+      m.is_ok() ? w.continuationFastCorrection[pos.piece_on(m.to_sq())][m.to_sq()] : 0;
+    const int fcv = pe.pawnFastCorrection + mie.minorFastCorrection + wnpe.nonPawnFastCorrection
+                  + bnpe.nonPawnFastCorrection + cntfcv;
 
-    return 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
+    return {14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv, 2048 * fcv};
+}
+
+void update_fast_correction(const Position&    pos,
+                            const Stack* const ss,
+                            Search::Worker&    workerThread,
+                            const int          error) {
+    const Move m      = (ss - 1)->currentMove;
+    auto&      shared = workerThread.sharedHistory;
+
+    const int deviation = std::clamp(error, -FAST_CORRECTION_CLAMP, FAST_CORRECTION_CLAMP)
+                        - workerThread.fastCorrectionMeanSum / FAST_CORRECTION_SPAN;
+    workerThread.fastCorrectionMeanSum += deviation;
+
+    auto update = [deviation](RelaxedAtomic<i16>& entry) {
+        entry = i16(fast_correction_update(entry, deviation));
+    };
+
+    update(shared.pawn_correction_entry(pos).pawnFastCorrection);
+    update(shared.minor_piece_correction_entry(pos).minorFastCorrection);
+    update(shared.nonpawn_correction_entry<WHITE>(pos).nonPawnFastCorrection);
+    update(shared.nonpawn_correction_entry<BLACK>(pos).nonPawnFastCorrection);
+
+    if (m.is_ok())
+    {
+        i16& entry = workerThread.continuationFastCorrection[pos.piece_on(m.to_sq())][m.to_sq()];
+        entry      = i16(fast_correction_update(entry, deviation));
+    }
 }
 
 // Add correctionHistory value to raw staticEval and guarantee evaluation
@@ -761,6 +803,10 @@ void Search::Worker::clear() {
         for (auto& h : to)
             h.fill(5);
 
+    for (auto& to : continuationFastCorrection)
+        to.fill(0);
+    fastCorrectionMeanSum = 0;
+
     refreshTable.clear(network[numaAccessToken]);
 }
 
@@ -857,7 +903,8 @@ Value Search::Worker::search(
     (ss + 2)->cutoffCnt        = 0;
     (ss + 1)->priorNMPFailHigh = 0;
 
-    const auto correctionValue = correction_value(*this, pos, ss);
+    const auto correction      = correction_value(*this, pos, ss);
+    const int  correctionValue = correction.history;
 
     // Step 4. Transposition table lookup
     excludedMove                   = ss->excludedMove;
@@ -885,7 +932,7 @@ Value Search::Worker::search(
         if (!is_valid(unadjustedStaticEval))
             unadjustedStaticEval = evaluate(pos);
 
-        ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
+        ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correction.total());
 
         // ttValue can be used as a better position evaluation
         if (is_valid(ttData.value)
@@ -895,7 +942,7 @@ Value Search::Worker::search(
     else
     {
         unadjustedStaticEval = evaluate(pos);
-        ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
+        ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correction.total());
 
         // Static evaluation is saved as it was before adjustment by correction history
         ttWriter.write(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_UNSEARCHED, Move::none(),
@@ -1694,6 +1741,11 @@ moves_loop:  // When in check, search starts here
                        moveCount != 0 ? depth : std::min(MAX_PLY - 1, depth + 6), bestMove,
                        unadjustedStaticEval, tt.generation());
 
+    if (!ss->inCheck && !excludedMove && !is_decisive(bestValue)
+        && ((bestValue > ss->staticEval) == bool(bestMove)
+            || (PvNode && bestMove && bestValue < beta)))
+        update_fast_correction(pos, ss, *this, bestValue - ss->staticEval);
+
     // Adjust correction history if the best move is not a capture and
     // the error direction matches whether we are above/below bounds.
     if (!ss->inCheck && !(bestMove && pos.capture(bestMove))
@@ -1783,7 +1835,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         bestValue = futilityBase = -VALUE_INFINITE;
     else
     {
-        const auto correctionValue = correction_value(*this, pos, ss);
+        const int correctionValue = correction_value(*this, pos, ss).total();
 
         if (ss->ttHit)
         {

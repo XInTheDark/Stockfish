@@ -338,6 +338,9 @@ class Worker {
     CapturePieceToHistory           captureHistory;
     CorrectionHistory<Continuation> continuationCorrectionHistory;
 
+    std::array<std::array<i16, SQUARE_NB>, PIECE_NB> continuationFastCorrection;
+    int                                              fastCorrectionMeanSum;
+
     TTMoveHistory    ttMoveHistory;
     SharedHistories& sharedHistory;
     ContinuationHistory (&continuationHistory)[2][2];
