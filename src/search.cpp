@@ -1183,6 +1183,12 @@ moves_loop:  // When in check, search starts here
 
     int moveCount = 0;
 
+    // Late quiet moves matter more at some node types than at others, so the late
+    // move pruning count is scaled by node type at non-PV nodes (in 1/16 units)
+    const int lateScale = PvNode || ss->inCheck || excludedMove ? 16
+                        : cutNode                               ? (ttData.move ? 32 : 24)
+                                                                : (ttData.move ? 22 : 12);
+
     // Step 14. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
     while ((move = mp.next_move()) != Move::none())
@@ -1230,7 +1236,8 @@ moves_loop:  // When in check, search starts here
         if (!rootNode && pos.non_pawn_material(us) && !is_loss(bestValue))
         {
             // Skip quiet moves if movecount exceeds our threshold
-            if (moveCount >= (3 + depth * depth) / (2 - improving))
+            const int lateBase = (3 + depth * depth) / (2 - improving);
+            if (moveCount >= std::max(1, (lateBase * lateScale + 8) / 16))
                 mp.skip_quiet_moves();
 
             // Reduced depth of the next LMR search
