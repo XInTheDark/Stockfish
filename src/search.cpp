@@ -1752,10 +1752,9 @@ moves_loop:  // When in check, search starts here
             || (PvNode && bestMove && bestValue < beta)))
         update_surprise(pos, ss, *this, bestValue - ss->staticEval);
 
-    // Adjust correction history if the best move is not a capture and
-    // the error direction matches whether we are above/below bounds.
-    if (!ss->inCheck && !(bestMove && pos.capture(bestMove))
-        && (bestValue > ss->staticEval) == bool(bestMove))
+    // Adjust correction history if the error direction matches whether we are
+    // above/below bounds, including when the best move is a capture.
+    if (!ss->inCheck && (bestValue > ss->staticEval) == bool(bestMove))
     {
         auto bonus =
           std::clamp(int(bestValue - ss->staticEval) * depth * (bestMove ? 12 : 19) / 128,
