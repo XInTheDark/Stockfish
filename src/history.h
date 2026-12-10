@@ -167,12 +167,14 @@ enum CorrHistType {
 // to the usual miss over the whole tree. Unlike a correction history entry it
 // keeps the size of the error, adapts within a few samples and also learns from
 // nodes where a capture was best.
-constexpr int SURPRISE_UNIT  = 16;
-constexpr int SURPRISE_CLAMP = 510;   // largest error taken from one sample
-constexpr int SURPRISE_SPAN  = 1024;  // samples averaged for the usual miss
+constexpr int SURPRISE_UNIT = 16;
+constexpr int SURPRISE_SPAN = 1024;  // samples averaged for the usual miss
+
+extern int surpriseRate;   // out of 256
+extern int surpriseClamp;  // largest error taken from one sample
 
 inline int surprise_update(int entry, int deviation) {
-    return entry + (deviation * SURPRISE_UNIT - entry) * 3 / 16;
+    return entry + (deviation * SURPRISE_UNIT - entry) * surpriseRate / 256;
 }
 
 template<typename T, int D>

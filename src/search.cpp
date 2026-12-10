@@ -46,6 +46,7 @@
 #include "thread.h"
 #include "timeman.h"
 #include "tt.h"
+#include "tune.h"
 #include "types.h"
 #include "uci.h"
 #include "ucioption.h"
@@ -65,6 +66,15 @@ void syzygy_extend_pv(const OptionsMap&            options,
                       Stockfish::Search::RootMove& rootMove,
                       Value&                       v,
                       const usize                  multiPV);
+
+int surpriseRate   = 48;
+int surpriseClamp  = 510;
+int surpriseWeight = 2048;
+int surpriseCont   = 128;
+TUNE(SetRange(8, 128), surpriseRate);
+TUNE(SetRange(64, 1024), surpriseClamp);
+TUNE(SetRange(0, 4096), surpriseWeight);
+TUNE(SetRange(0, 256), surpriseCont);
 
 using namespace Search;
 
@@ -120,9 +130,10 @@ Correction correction_value(const Worker& w, const Position& pos, const Stack* c
     const int cntsur =
       m.is_ok() ? w.continuationSurprise[pos.piece_on(m.to_sq())][m.to_sq()] : 0;
     const int sur =
-      pe.pawnSurprise + mie.minorSurprise + wnpe.nonPawnSurprise + bnpe.nonPawnSurprise + cntsur;
+      pe.pawnSurprise + mie.minorSurprise + wnpe.nonPawnSurprise + bnpe.nonPawnSurprise
+      + cntsur * surpriseCont / 128;
 
-    return {14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv, 2048 * sur};
+    return {14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv, surpriseWeight * sur};
 }
 
 void update_surprise(const Position& pos,
@@ -135,7 +146,7 @@ void update_surprise(const Position& pos,
     // Misses are one-sided on average, mostly because captures that beat the
     // eval are large. Learn only the difference from the usual miss, so that the
     // eval keeps its average level.
-    const int deviation = std::clamp(error, -SURPRISE_CLAMP, SURPRISE_CLAMP)
+    const int deviation = std::clamp(error, -surpriseClamp, surpriseClamp)
                         - workerThread.surpriseMeanSum / SURPRISE_SPAN;
     workerThread.surpriseMeanSum += deviation;
 
