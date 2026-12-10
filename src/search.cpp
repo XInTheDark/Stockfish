@@ -109,6 +109,46 @@ int correction_value(const Worker& w, const Position& pos, const Stack* const ss
     return 14120 * pcv + 9650 * micv + 12401 * (wnpcv + bnpcv) + cntcv;
 }
 
+// sigmoid(z / 1024) * 65536, for z in [-8192, 8192) in steps of 64
+const std::array<int, 256> logistic = [] {
+    std::array<int, 256> table{};
+    for (int i = 0; i < 256; ++i)
+        table[i] = int(65536 / (1 + std::exp((8160 - 64 * i) / 1024.0)));
+    return table;
+}();
+
+// baseCount * exp(x / 1024), rounded. With x = 0 this is baseCount.
+int scaled_move_count(int baseCount, int x) {
+    return std::max(1, int((baseCount * (2097152 + 2048 * i64(x) + x * x) + 1048576) / 2097152));
+}
+
+// The late move statistics that apply to one node
+struct LateMoveContext {
+    int* pawn;
+    int* prevMove;
+    int* nodeType;
+    int* global;
+
+    // The learned log-odds relative to the prior, in units of 1/1024
+    int value() const { return (*global + *pawn + *prevMove + *nodeType) / 64; }
+
+    // One step of online logistic regression. The prior log-odds that a quiet move
+    // at baseCount raises alpha fall with depth, and fall by one more unit for each
+    // factor of e in the move count past baseCount.
+    void update(Depth depth, bool improving, int baseCount, int moveCount, bool raisedAlpha) {
+        const int prior = -1638 - 666 * std::min(depth, 6) - 205 * !improving;
+        // reductions[i] is 2872 / 128 * log(i), and log(i) * 1024 is reductions[i] * 46
+        const int z    = prior + value() - (reductions[moveCount] - reductions[baseCount]) * 46;
+        const int p    = logistic[std::clamp((z + 8192) >> 6, 0, 255)];
+        const int step = (65536 * raisedAlpha - p) / 48;
+
+        *pawn += step - *pawn / 256;
+        *prevMove += step - *prevMove / 256;
+        *nodeType += step - *nodeType / 1024;
+        *global += step / 4 - *global / 4096;
+    }
+};
+
 // Add correctionHistory value to raw staticEval and guarantee evaluation
 // does not hit the tablebase range.
 Value to_corrected_static_eval(const Value v, const int cv) {
@@ -756,6 +796,7 @@ void Search::Worker::clear() {
                         h.fill(-553);
 
     ttMoveHistory = -40;
+    lateMoveStats.clear();
 
     for (auto& to : continuationCorrectionHistory)
         for (auto& h : to)
@@ -1183,6 +1224,24 @@ moves_loop:  // When in check, search starts here
 
     int moveCount = 0;
 
+    // At non-PV nodes, scale the late move pruning count by exp(lateScale / 1024),
+    // as learned from late quiet moves in similar nodes. The limit of 0.7 keeps it
+    // between about half and twice the usual count.
+    const bool      learnLate = !PvNode && !ss->inCheck && !excludedMove && depth <= 12;
+    LateMoveContext late{};
+    int             lateScale = 0;
+    if (learnLate)
+    {
+        const Move pm   = (ss - 1)->currentMove;
+        const int  pmId = pm.is_ok() ? pos.piece_on(pm.to_sq()) * 64 + pm.to_sq() : 0;
+
+        late.pawn     = &lateMoveStats.pawn[us][pos.pawn_key() & 4095];
+        late.prevMove = &lateMoveStats.prevMove[us][pmId];
+        late.nodeType = &lateMoveStats.nodeType[cutNode + 2 * allNode + 4 * bool(ttData.move)];
+        late.global   = &lateMoveStats.global;
+        lateScale     = std::clamp(late.value(), -717, 717);
+    }
+
     // Step 14. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
     while ((move = mp.next_move()) != Move::none())
@@ -1230,7 +1289,8 @@ moves_loop:  // When in check, search starts here
         if (!rootNode && pos.non_pawn_material(us) && !is_loss(bestValue))
         {
             // Skip quiet moves if movecount exceeds our threshold
-            if (moveCount >= (3 + depth * depth) / (2 - improving))
+            const int lateBase = (3 + depth * depth) / (2 - improving);
+            if (moveCount >= scaled_move_count(lateBase, lateScale))
                 mp.skip_quiet_moves();
 
             // Reduced depth of the next LMR search
@@ -1497,6 +1557,14 @@ moves_loop:  // When in check, search starts here
 
         // Step 21. Undo move
         undo_move(pos, move);
+
+        // Learn from late quiet moves that were searched
+        if (learnLate && !capture && !threads.stop.load(std::memory_order_relaxed))
+        {
+            const int lateBase = (3 + depth * depth) / (2 - improving);
+            if (moveCount * 4 > lateBase)
+                late.update(depth, improving, lateBase, moveCount, value > alpha);
+        }
 
         assert(value > -VALUE_INFINITE && value < VALUE_INFINITE);
 

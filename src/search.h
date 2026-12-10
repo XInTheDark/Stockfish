@@ -312,6 +312,26 @@ class SearchManager {
     const UpdateContext& updates;
 };
 
+// LateMoveStats learns online how often a late quiet move still raises alpha, per
+// node type, pawn structure and previous move. Late move pruning then waits longer
+// where late moves have been working and cuts earlier where they have not. Values
+// are log-odds in units of 1/65536, relative to a fixed prior for each depth.
+struct LateMoveStats {
+    std::array<std::array<int, 4096>, COLOR_NB>                 pawn;
+    std::array<std::array<int, PIECE_NB * SQUARE_NB>, COLOR_NB> prevMove;
+    std::array<int, 8>                                          nodeType;
+    int                                                         global;
+
+    void clear() {
+        for (auto& c : pawn)
+            c.fill(0);
+        for (auto& c : prevMove)
+            c.fill(0);
+        nodeType.fill(0);
+        global = 0;
+    }
+};
+
 // Search::Worker is the class that does the actual search.
 // It is instantiated once per thread, and it is responsible for keeping track
 // of the search history, and storing data required for the search.
@@ -339,6 +359,7 @@ class Worker {
     CorrectionHistory<Continuation> continuationCorrectionHistory;
 
     TTMoveHistory    ttMoveHistory;
+    LateMoveStats    lateMoveStats;
     SharedHistories& sharedHistory;
     ContinuationHistory (&continuationHistory)[2][2];
 
