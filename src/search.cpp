@@ -117,31 +117,45 @@ correction_and_volatility(const Worker& w, const Position& pos, const Stack* con
     return {cv, up, down};
 }
 
+// One step of a volatility average. A hit moves the value v by 96/512 of its
+// distance to the target, a miss moves it by 48/512 towards zero, and the step is
+// rounded to nearest with ties away from zero. In integers that is
+// (26 * v + 6 * target + 16 - (v > target)) / 32 for a hit and
+// (29 * v + 15) / 32 for a miss. It has no branches, because whether a value
+// changes is hard to predict.
+struct VolatilityStep {
+    VolatilityStep(const bool hit, const int target) :
+        mul(hit ? 26 : 29),
+        add(hit ? 6 * target + 16 : 15),
+        limit(hit ? target : 255) {}
+
+    void operator()(RelaxedAtomic<u8>& entry) const {
+        const int v = entry;
+        entry       = u8((v * mul + add - (v > limit)) >> 5);
+    }
+
+    int mul, add, limit;
+};
+
 void update_volatility_history(const Position& pos,
                                Search::Worker& workerThread,
-                               const int       upTarget,
-                               const int       upWeight,
-                               const int       downTarget,
-                               const int       downWeight) {
+                               const int       diff,
+                               const bool      upHit,
+                               const bool      downHit) {
     auto& shared = workerThread.sharedHistory;
     auto& pe     = shared.pawn_correction_entry(pos);
     auto& wnpe   = shared.nonpawn_correction_entry<WHITE>(pos);
     auto& bnpe   = shared.nonpawn_correction_entry<BLACK>(pos);
 
-    // Rounded EMA step, so that small values can still decay towards zero
-    auto ema = [](auto& entry, const int target, const int weight) {
-        const int v     = entry;
-        const int d     = (target - v) * weight;
-        const int delta = (d + (d > 0 ? 256 : -256)) / 512;
-        if (delta)
-            entry = u8(v + delta);
-    };
-    ema(pe.pawnVolUp, upTarget, upWeight);
-    ema(pe.pawnVolDown, downTarget, downWeight);
-    ema(wnpe.nonPawnVolUp, upTarget, upWeight);
-    ema(wnpe.nonPawnVolDown, downTarget, downWeight);
-    ema(bnpe.nonPawnVolUp, upTarget, upWeight);
-    ema(bnpe.nonPawnVolDown, downTarget, downWeight);
+    const VolatilityStep up(upHit, std::max(diff, 0) / 2);
+    const VolatilityStep down(downHit, std::max(-diff, 0) / 2);
+
+    up(pe.pawnVolUp);
+    down(pe.pawnVolDown);
+    up(wnpe.nonPawnVolUp);
+    down(wnpe.nonPawnVolDown);
+    up(bnpe.nonPawnVolUp);
+    down(bnpe.nonPawnVolDown);
 }
 
 // Add correctionHistory value to raw staticEval and guarantee evaluation
@@ -1752,8 +1766,7 @@ moves_loop:  // When in check, search starts here
         const bool exactPv = PvNode && bestMove && bestValue < beta;
         const bool upHit   = exactPv || (bestMove && diff > 0);
         const bool downHit = exactPv || (!bestMove && diff <= 0);
-        update_volatility_history(pos, *this, upHit ? std::max(diff, 0) / 2 : 0, 96 >> !upHit,
-                                  downHit ? std::max(-diff, 0) / 2 : 0, 96 >> !downHit);
+        update_volatility_history(pos, *this, diff, upHit, downHit);
     }
 
     // The search is now complete

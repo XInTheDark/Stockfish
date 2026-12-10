@@ -162,8 +162,10 @@ enum CorrHistType {
     Continuation,  // Combined history of move pairs
 };
 
+// Aligned to 16 bytes so that no entry straddles two cache lines: the prefetch
+// of an entry then covers all of its fields.
 template<typename T, int D>
-struct CorrectionBundle {
+struct alignas(16) CorrectionBundle {
     StatsEntry<T, D, true> pawn[2];  // Indexed by queen exists
     StatsEntry<T, D, true> minor;
     StatsEntry<T, D, true> nonPawnWhite;
@@ -185,8 +187,8 @@ struct CorrectionBundle {
         nonPawnVolDown = 10;
     }
 };
-static_assert(sizeof(CorrectionBundle<i16, CORRECTION_HISTORY_LIMIT>) == 14,
-              "CorrectionBundle should be 14 bytes");
+static_assert(sizeof(CorrectionBundle<i16, CORRECTION_HISTORY_LIMIT>) == 16,
+              "CorrectionBundle should be 16 bytes");
 
 namespace Detail {
 
