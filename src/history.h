@@ -75,6 +75,17 @@ struct StatsEntry {
 
         assert(std::abs(T(*this)) <= D);
     }
+
+    void update_joint(int bonus, int jFactor) {
+        int clampedBonus = std::clamp(bonus, -D, D);
+        int absBonus     = std::abs(clampedBonus);
+        T   val          = *this;
+        int newVal =
+          int(val) + clampedBonus - (val * absBonus / D) / 2 - jFactor * absBonus / 1024;
+        *this = T(std::clamp(newVal, -D, D));
+
+        assert(std::abs(T(*this)) <= D);
+    }
 };
 
 enum StatsType {

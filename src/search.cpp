@@ -2099,16 +2099,58 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
 void update_quiet_histories(
   const Position& pos, Stack* ss, Search::Worker& workerThread, Move move, int bonus) {
 
-    Color us = pos.side_to_move();
-    workerThread.mainHistory[us][move.raw()] << bonus;  // Untuned to prevent duplicate effort
+    static constexpr std::array<ConthistBonus, 5> conthist_bonuses = {
+      {{1, 511}, {2, 345}, {3, 151}, {4, 257}, {6, 203}}};
+    constexpr int CMHCMultipliers[] = {95, 98, 113, 108, 123, 119};
+
+    const Color  us = pos.side_to_move();
+    const Piece  pc = pos.moved_piece(move);
+    const Square to = move.to_sq();
+
+    auto& mainEntry = workerThread.mainHistory[us][move.raw()];
+    auto& pawnEntry = workerThread.sharedHistory.pawn_entry(pos)[pc][to];
+
+    int jointPred = 2 * int(mainEntry) + 2 * int(pawnEntry);
+    for (const auto [i, weight] : conthist_bonuses)
+    {
+        if (ss->inCheck && i > 2)
+            break;
+
+        if (((ss - i)->currentMove).is_ok())
+            jointPred += int((*(ss - i)->continuationHistory)[pc][to]);
+    }
 
     if (ss->ply < LOW_PLY_HISTORY_SIZE)
-        workerThread.lowPlyHistory[ss->ply][move.raw()] << bonus * 734 / 1024;
+        jointPred += 8 * int(workerThread.lowPlyHistory[ss->ply][move.raw()]) / (1 + ss->ply);
 
-    update_continuation_histories(ss, pos.moved_piece(move), move.to_sq(), bonus * 795 / 1024);
+    // Ridge-LMS joint gravity: 1/2 local L2 decay + 1/2 joint ensemble decay
+    int jFactor = std::clamp((jointPred - 8000) * 4 / 625, -2048, 2048);
 
-    workerThread.sharedHistory.pawn_entry(pos)[pos.moved_piece(move)][move.to_sq()]
-      << bonus * (bonus > -5 ? 1056 : 423) / 1024;
+    mainEntry.update_joint(bonus, jFactor);
+
+    if (ss->ply < LOW_PLY_HISTORY_SIZE)
+        workerThread.lowPlyHistory[ss->ply][move.raw()].update_joint(bonus * 734 / 1024, jFactor);
+
+    int positiveCount = 0;
+    int contBonus     = bonus * 795 / 1024;
+    for (const auto [i, weight] : conthist_bonuses)
+    {
+        if (ss->inCheck && i > 2)
+            break;
+
+        if (((ss - i)->currentMove).is_ok())
+        {
+            auto& historyEntry = (*(ss - i)->continuationHistory)[pc][to];
+            if (historyEntry > 0)
+                positiveCount++;
+
+            int multiplier = CMHCMultipliers[positiveCount];
+            historyEntry.update_joint(contBonus * weight * multiplier / 65536 + 73 * (i < 2),
+                                      jFactor);
+        }
+    }
+
+    pawnEntry.update_joint(bonus * (bonus > -5 ? 1056 : 423) / 1024, jFactor);
 }
 }
 
