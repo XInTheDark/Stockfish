@@ -2099,16 +2099,38 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
 void update_quiet_histories(
   const Position& pos, Stack* ss, Search::Worker& workerThread, Move move, int bonus) {
 
-    Color us = pos.side_to_move();
-    workerThread.mainHistory[us][move.raw()] << bonus;  // Untuned to prevent duplicate effort
+    static constexpr std::array<ConthistBonus, 5> conthist_bonuses = {
+      {{1, 511}, {2, 345}, {3, 151}, {4, 257}, {6, 203}}};
+
+    const Color  us = pos.side_to_move();
+    const Piece  pc = pos.moved_piece(move);
+    const Square to = move.to_sq();
+
+    auto& mainEntry = workerThread.mainHistory[us][move.raw()];
+    auto& pawnEntry = workerThread.sharedHistory.pawn_entry(pos)[pc][to];
+
+    int jointPred = 2 * int(mainEntry) + 2 * int(pawnEntry);
+    for (const auto [i, weight] : conthist_bonuses)
+    {
+        if (ss->inCheck && i > 2)
+            break;
+
+        if (((ss - i)->currentMove).is_ok())
+            jointPred += int((*(ss - i)->continuationHistory)[pc][to]);
+    }
+
+    int sgn  = bonus >= 0 ? 1 : -1;
+    int mult = std::clamp(256 - sgn * (jointPred - 12000) / 192, 16, 512);
+    bonus    = bonus * mult / 256;
+
+    mainEntry << bonus;  // Untuned to prevent duplicate effort
 
     if (ss->ply < LOW_PLY_HISTORY_SIZE)
         workerThread.lowPlyHistory[ss->ply][move.raw()] << bonus * 734 / 1024;
 
-    update_continuation_histories(ss, pos.moved_piece(move), move.to_sq(), bonus * 795 / 1024);
+    update_continuation_histories(ss, pc, to, bonus * 795 / 1024);
 
-    workerThread.sharedHistory.pawn_entry(pos)[pos.moved_piece(move)][move.to_sq()]
-      << bonus * (bonus > -5 ? 1056 : 423) / 1024;
+    pawnEntry << bonus * (bonus > -5 ? 1056 : 423) / 1024;
 }
 }
 
