@@ -2039,14 +2039,46 @@ void update_all_stats(const Position& pos,
 
     if (!pos.capture_stage(bestMove))
     {
-        update_quiet_histories(pos, ss, workerThread, bestMove, bonus * 903 / 1024);
+        std::array<int, SEARCHEDLIST_CAPACITY> pairScales;
+        pairScales.fill(1024);
+        int bestScale = 1024;
+        if (!ss->inCheck && quietsSearched.size() > 0)
+        {
+            const auto quietHistoryScore = [&](Move move) {
+                const Piece  pc = pos.moved_piece(move);
+                const Square to = move.to_sq();
+                int score = 2 * int(workerThread.mainHistory[pos.side_to_move()][move.raw()]);
+                score += 2 * int(workerThread.sharedHistory.pawn_entry(pos)[pc][to]);
+                static constexpr int offsets[] = {1, 2, 3, 4, 6};
+                for (int i : offsets)
+                    if (((ss - i)->currentMove).is_ok())
+                        score += int((*(ss - i)->continuationHistory)[pc][to]);
+                if (ss->ply < LOW_PLY_HISTORY_SIZE)
+                    score += 8 * int(workerThread.lowPlyHistory[ss->ply][move.raw()]) / (1 + ss->ply);
+                if ((pos.check_squares(type_of(pc)) & to) && pos.see_ge(move, -75))
+                    score += 16384;
+                return score;
+            };
 
-        // Decrease stats for all non-best quiet moves
+            const int bestScore = quietHistoryScore(bestMove);
+            int scaleSum = 0;
+            for (int i = 0; i < quietsSearched.ssize(); ++i)
+            {
+                pairScales[i] =
+                  std::clamp(4096 - (bestScore - quietHistoryScore(quietsSearched[i])), 0, 4096) / 4;
+                scaleSum += pairScales[i];
+            }
+            bestScale = scaleSum / quietsSearched.ssize();
+        }
+        update_quiet_histories(pos, ss, workerThread, bestMove, bonus * 903 / 1024 * bestScale / 1024);
+
+        // Decrease stats for non-best quiet moves, weighted by their pairwise history margin
         int actualMalus = malus * 1168 / 1024;
-        for (Move move : quietsSearched)
+        for (int i = 0; i < quietsSearched.ssize(); ++i)
         {
             actualMalus = actualMalus * 922 / 1024;
-            update_quiet_histories(pos, ss, workerThread, move, -actualMalus);
+            update_quiet_histories(
+              pos, ss, workerThread, quietsSearched[i], -actualMalus * pairScales[i] / 1024);
         }
     }
     else
