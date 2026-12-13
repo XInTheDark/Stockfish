@@ -1446,6 +1446,10 @@ moves_loop:  // When in check, search starts here
             value         = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, d, true);
             ss->reduction = 0;
 
+            // Recheck near-miss fail-lows one ply deeper before accepting the reduction.
+            if (depth >= 6 && d + 1 < newDepth && value <= alpha && value >= alpha - 24)
+                value = std::max(value, -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, d + 1, true));
+
             // Do a full-depth search when reduced LMR search fails high
             // (*Scaler) Shallower searches here don't scale well
             if (value > alpha)
